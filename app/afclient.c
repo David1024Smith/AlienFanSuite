@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <stdarg.h>
 #include <string.h>
+#include <unistd.h>
 
 struct AFClient {
     io_connect_t conn;
@@ -131,14 +132,14 @@ AFClient *af_open(void)
 {
     gErr[0] = 0;
     int n = 0;
+    /* 只连接已就绪（Ready=Yes）的 AlienFan 实例，避免开机阶段抢连未探测完或 standby 的实例 */
     io_service_t svc = find_service(1, &n);
-    if (!svc) svc = find_service(0, &n);
 
     if (!svc) {
         if (n == 0)
             seterr("找不到 AlienFan 服务：kext 未加载，或 personality 未匹配");
         else
-            seterr("有 %d 个 AlienFan 实例，但都打不开", n);
+            seterr("AlienFan 驱动仍在初始化（发现 %d 个实例），稍后自动重连", n);
         return NULL;
     }
 
@@ -286,8 +287,10 @@ int af_set_boost(AFClient *c, int fanIndex, int percent)
 int af_set_all_boost(AFClient *c, int percent, int fanCount)
 {
     int rc = 0;
-    for (int i = 0; i < fanCount; i++)
+    for (int i = 0; i < fanCount; i++) {
+        if (i > 0) usleep(30000); /* 30ms 间隔，避免 Dell EC 丢弃背靠背风扇写入 */
         if (af_set_boost(c, i, percent) != 0) rc = -1;
+    }
     return rc;
 }
 

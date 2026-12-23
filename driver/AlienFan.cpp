@@ -19,9 +19,14 @@
 
 #include "AlienFan.hpp"
 #include <IOKit/IOLib.h>
+#include <libkern/OSAtomic.h>
 #include <mach/kmod.h>
 
 #define LOG_PREFIX "AlienFan: "
+
+/* 跨实例计数器：避免 AlienFanACPI（provider 直连）与 AlienFan（IOResources 兜底）
+ * 在开机阶段并发探测同一颗 \_SB.AMW1.WMAX，引发 Dell EC SMM 邮箱碰撞。 */
+static volatile SInt32 gReadyInstances = 0;
 
 /* ------------------------------------------------------------------ */
 /* kmod_info                                                          */
@@ -49,7 +54,7 @@ kern_return_t AlienFan_kmod_stop(kmod_info_t *, void *)
 
 }   /* extern "C" */
 
-KMOD_EXPLICIT_DECL(com.dongdong.AlienFan, "2.0.0",
+KMOD_EXPLICIT_DECL(com.dongdong.AlienFan, "2.1.1",
                    AlienFan_kmod_start, AlienFan_kmod_stop)
 
 /* ------------------------------------------------------------------ */
@@ -161,6 +166,7 @@ bool AlienFan::init(OSDictionary *dict)
     fAcpi        = NULL;
     fWorkLoop    = NULL;
     fTimer       = NULL;
+    fWmaxLock    = IOLockAlloc();
     fDelta       = 0;
     fDeviceIndex = -1;
     fSystemId    = -1;
@@ -170,11 +176,13 @@ bool AlienFan::init(OSDictionary *dict)
     fLastPower   = 0;
     fHasGmode    = false;
     fReady       = false;
+    fPercentSupported = false;
     fProbeRetry  = 0;
 
     for (int i = 0; i < ALIENFAN_MAX_FANS; i++) {
         fFanIds[i]    = 0;
         fFanSensor[i] = -1;
+        fMaxRpm[i]    = 0;
     }
     for (int i = 0; i < ALIENFAN_MAX_SENSORS; i++)
         fSensorIdx[i] = 0;
@@ -231,9 +239,11 @@ bool AlienFan::start(IOService *provider)
         fDeviceIndex = -2;
         fDelta       = 0;
         setProperty("ACPIObject", "provider");
+        onTimer();
+    } else {
+        /* IOResources 兜底实例：延迟 3s 再探测，若 provider 直连实例已就绪则不重复打扰 WMAX */
+        fTimer->setTimeoutMS(3000);
     }
-
-    onTimer();
 
     registerService();
     return true;
@@ -250,7 +260,10 @@ void AlienFan::stop(IOService *provider)
     OSSafeReleaseNULL(fWorkLoop);
     OSSafeReleaseNULL(fAcpi);
 
-    fReady = false;
+    if (fReady) {
+        OSDecrementAtomic(&gReadyInstances);
+        fReady = false;
+    }
     super::stop(provider);
 }
 
@@ -259,6 +272,10 @@ void AlienFan::free(void)
     OSSafeReleaseNULL(fAcpi);
     OSSafeReleaseNULL(fTimer);
     OSSafeReleaseNULL(fWorkLoop);
+    if (fWmaxLock) {
+        IOLockFree(fWmaxLock);
+        fWmaxLock = NULL;
+    }
     super::free();
 }
 
@@ -281,7 +298,12 @@ int AlienFan::evalRaw(IOACPIPlatformDevice *dev, UInt8 com, UInt8 sub, UInt8 a1,
         OSObject *params[3] = { p0, p1, p2 };
         OSObject *ret = NULL;
 
+        /* 严格串行化所有 WMAX 调用并留出 2ms EC SMM 恢复间隔，彻底消除并发读写错位/锁死 */
+        if (fWmaxLock) IOLockLock(fWmaxLock);
         IOReturn kr = dev->evaluateObject("WMAX", &ret, params, 3, 0);
+        IOSleep(2);
+        if (fWmaxLock) IOLockUnlock(fWmaxLock);
+
         if (kr == kIOReturnSuccess && ret) {
             if (OSNumber *num = OSDynamicCast(OSNumber, ret)) {
                 result = (int)(SInt32)num->unsigned32BitValue();
@@ -423,8 +445,14 @@ bool AlienFan::probeCurrent(void)
         fPowers[fPowerCount++] = 1;
     }
 
-    /* --- 风扇与温度传感器的对应关系 --- */
+    /* --- 风扇与温度传感器的对应关系 + 缓存 MaxRPM 与 Percent 支持性 --- */
+    fPercentSupported = false;
     for (int i = 0; i < fFanCount; i++) {
+        fMaxRpm[i] = runMain(kCtlGetMaxRPM, fFanIds[i], 0);
+        int pctProbe = runMain(kCtlGetFanPercent, fFanIds[i], 0);
+        if (pctProbe > 0 && pctProbe <= 100) {
+            fPercentSupported = true;
+        }
         int sid = runMain(kCtlGetFanType, fFanIds[i], 0);
         if (sid < 0)
             continue;
@@ -546,6 +574,7 @@ int AlienFan::getFanRPM(int i)
 int AlienFan::getFanPercent(int i)
 {
     if (i < 0 || i >= fFanCount) return -1;
+    if (!fPercentSupported) return 0;
     return runMain(kCtlGetFanPercent, fFanIds[i], 0);
 }
 
@@ -558,7 +587,9 @@ int AlienFan::getFanBoost(int i)
 int AlienFan::getMaxRPM(int i)
 {
     if (i < 0 || i >= fFanCount) return -1;
-    return runMain(kCtlGetMaxRPM, fFanIds[i], 0);
+    if (fMaxRpm[i] > 0) return fMaxRpm[i];
+    fMaxRpm[i] = runMain(kCtlGetMaxRPM, fFanIds[i], 0);
+    return fMaxRpm[i];
 }
 
 int AlienFan::getTempValue(int sensorIndex)
@@ -691,6 +722,12 @@ void AlienFan::applyBootProfile(void)
 
 void AlienFan::onTimer(void)
 {
+    /* 若本实例是 IOResources 兜底且已有 provider 实例就绪，直接静默退出，避免双实例争抢 WMAX */
+    if (!fAcpi && fDeviceIndex == -1 && gReadyInstances > 0) {
+        setProperty("Role", "standby");
+        return;
+    }
+
     /* -2 = provider 直接匹配、尚未探测；-1 = 待扫描。两者都要进探测 */
     if (!fAcpi || fDeviceIndex < 0) {
         if (++fProbeRetry > 20) {
@@ -707,6 +744,7 @@ void AlienFan::onTimer(void)
 
     if (!fReady) {
         fReady = true;
+        OSIncrementAtomic(&gReadyInstances);
         setProperty("Ready", kOSBooleanTrue);
         refreshProperties();
         applyBootProfile();

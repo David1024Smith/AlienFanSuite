@@ -1,6 +1,7 @@
 #import "curve.h"
 #include <math.h>
 #include <stdlib.h>
+#include <unistd.h>
 
 NSString * const AFCurveDidTickNotification = @"AFCurveDidTick";
 
@@ -40,20 +41,23 @@ static NSString * const AFCurveEnabledKey = @"AlienFanCurveEnabled";
 
 + (AFPreset *)defaultQuiet
 {
-    /* 12 点，30–100°C 密集采样：优先安静，高温才逐步拉升 */
+    /* 静音预设：直接切回硬件 BIOS 安静档（0xA3）且 boost=0，避免手动低 boost 引发停转或噪声 */
     AFPreset *p = [AFPreset presetWithName:@"静音"];
+    p.powerRaw = 0xA3;
+    p.useCurve = NO;
+    p.fixedBoost = 0;
     p.points = [@[
-        [[AFCurvePoint alloc] initWithTemp:30 boost:5],
-        [[AFCurvePoint alloc] initWithTemp:37 boost:8],
-        [[AFCurvePoint alloc] initWithTemp:44 boost:12],
-        [[AFCurvePoint alloc] initWithTemp:51 boost:18],
-        [[AFCurvePoint alloc] initWithTemp:58 boost:25],
-        [[AFCurvePoint alloc] initWithTemp:64 boost:34],
-        [[AFCurvePoint alloc] initWithTemp:70 boost:45],
-        [[AFCurvePoint alloc] initWithTemp:76 boost:58],
-        [[AFCurvePoint alloc] initWithTemp:82 boost:70],
-        [[AFCurvePoint alloc] initWithTemp:88 boost:82],
-        [[AFCurvePoint alloc] initWithTemp:94 boost:92],
+        [[AFCurvePoint alloc] initWithTemp:30 boost:0],
+        [[AFCurvePoint alloc] initWithTemp:37 boost:0],
+        [[AFCurvePoint alloc] initWithTemp:44 boost:0],
+        [[AFCurvePoint alloc] initWithTemp:51 boost:0],
+        [[AFCurvePoint alloc] initWithTemp:58 boost:5],
+        [[AFCurvePoint alloc] initWithTemp:64 boost:15],
+        [[AFCurvePoint alloc] initWithTemp:70 boost:30],
+        [[AFCurvePoint alloc] initWithTemp:76 boost:48],
+        [[AFCurvePoint alloc] initWithTemp:82 boost:68],
+        [[AFCurvePoint alloc] initWithTemp:88 boost:85],
+        [[AFCurvePoint alloc] initWithTemp:94 boost:95],
         [[AFCurvePoint alloc] initWithTemp:100 boost:100]
     ] mutableCopy];
     return p;
@@ -61,19 +65,21 @@ static NSString * const AFCurveEnabledKey = @"AlienFanCurveEnabled";
 
 + (AFPreset *)defaultBalanced
 {
-    /* 12 点：噪音与散热折中，中温段平稳爬升 */
+    /* 均衡预设：自动切到 0x00（手动解锁）使 boost 在 Area-51m R2 等 AMW1 机型真正生效 */
     AFPreset *p = [AFPreset presetWithName:@"均衡"];
+    p.powerRaw = 0x00;
+    p.useCurve = YES;
     p.points = [@[
-        [[AFCurvePoint alloc] initWithTemp:30 boost:15],
-        [[AFCurvePoint alloc] initWithTemp:37 boost:20],
-        [[AFCurvePoint alloc] initWithTemp:44 boost:28],
-        [[AFCurvePoint alloc] initWithTemp:51 boost:37],
-        [[AFCurvePoint alloc] initWithTemp:58 boost:48],
-        [[AFCurvePoint alloc] initWithTemp:64 boost:60],
-        [[AFCurvePoint alloc] initWithTemp:70 boost:72],
-        [[AFCurvePoint alloc] initWithTemp:76 boost:82],
-        [[AFCurvePoint alloc] initWithTemp:82 boost:90],
-        [[AFCurvePoint alloc] initWithTemp:88 boost:96],
+        [[AFCurvePoint alloc] initWithTemp:30 boost:0],
+        [[AFCurvePoint alloc] initWithTemp:37 boost:0],
+        [[AFCurvePoint alloc] initWithTemp:44 boost:10],
+        [[AFCurvePoint alloc] initWithTemp:51 boost:20],
+        [[AFCurvePoint alloc] initWithTemp:58 boost:32],
+        [[AFCurvePoint alloc] initWithTemp:64 boost:45],
+        [[AFCurvePoint alloc] initWithTemp:70 boost:58],
+        [[AFCurvePoint alloc] initWithTemp:76 boost:70],
+        [[AFCurvePoint alloc] initWithTemp:82 boost:82],
+        [[AFCurvePoint alloc] initWithTemp:88 boost:92],
         [[AFCurvePoint alloc] initWithTemp:94 boost:100],
         [[AFCurvePoint alloc] initWithTemp:100 boost:100]
     ] mutableCopy];
@@ -82,17 +88,19 @@ static NSString * const AFCurveEnabledKey = @"AlienFanCurveEnabled";
 
 + (AFPreset *)defaultPerformance
 {
-    /* 12 点：低温即高转速，76°C 后拉满 */
+    /* 性能预设：0x00 解锁 + 积极降温曲线，适配 3600/3400 RPM 及高功耗独显 */
     AFPreset *p = [AFPreset presetWithName:@"性能"];
+    p.powerRaw = 0x00;
+    p.useCurve = YES;
     p.points = [@[
-        [[AFCurvePoint alloc] initWithTemp:30 boost:55],
-        [[AFCurvePoint alloc] initWithTemp:37 boost:62],
-        [[AFCurvePoint alloc] initWithTemp:44 boost:70],
-        [[AFCurvePoint alloc] initWithTemp:51 boost:78],
-        [[AFCurvePoint alloc] initWithTemp:58 boost:85],
-        [[AFCurvePoint alloc] initWithTemp:64 boost:91],
-        [[AFCurvePoint alloc] initWithTemp:70 boost:96],
-        [[AFCurvePoint alloc] initWithTemp:76 boost:100],
+        [[AFCurvePoint alloc] initWithTemp:30 boost:30],
+        [[AFCurvePoint alloc] initWithTemp:37 boost:35],
+        [[AFCurvePoint alloc] initWithTemp:44 boost:42],
+        [[AFCurvePoint alloc] initWithTemp:51 boost:52],
+        [[AFCurvePoint alloc] initWithTemp:58 boost:64],
+        [[AFCurvePoint alloc] initWithTemp:64 boost:74],
+        [[AFCurvePoint alloc] initWithTemp:70 boost:84],
+        [[AFCurvePoint alloc] initWithTemp:76 boost:92],
         [[AFCurvePoint alloc] initWithTemp:82 boost:100],
         [[AFCurvePoint alloc] initWithTemp:88 boost:100],
         [[AFCurvePoint alloc] initWithTemp:94 boost:100],
@@ -153,8 +161,9 @@ static NSString * const AFCurveEnabledKey = @"AlienFanCurveEnabled";
     NSMutableArray *pts = [NSMutableArray array];
     for (NSArray *pair in (NSArray *)d[@"points"] ?: @[]) {
         if (![pair isKindOfClass:[NSArray class]] || pair.count < 2) continue;
-        [pts addObject:[[AFCurvePoint alloc] initWithTemp:[pair[0] doubleValue]
-                                                    boost:[pair[1] doubleValue]]];
+        double tv = fmax(30.0, fmin(100.0, [pair[0] doubleValue]));
+        double bv = fmax(0.0, fmin(100.0, [pair[1] doubleValue]));
+        [pts addObject:[[AFCurvePoint alloc] initWithTemp:tv boost:bv]];
     }
     p.points = pts;
     return p;
@@ -175,9 +184,19 @@ static NSString * const AFCurveEnabledKey = @"AlienFanCurveEnabled";
 /* ---------------- 引擎 ---------------- */
 
 @interface AFCurveEngine ()
+{
+    NSInteger _appliedBoostPerFan[AF_MAX_FANS];
+    double    _lastWriteTempPerFan[AF_MAX_FANS];
+    NSTimeInterval _lastWriteTimePerFan[AF_MAX_FANS];
+    double    _tempSmooth[AF_MAX_SENSORS];
+    BOOL      _tempSmoothValid[AF_MAX_SENSORS];
+    NSInteger _stuckFanTicks;
+    NSInteger _ecRecoveryStrikes;
+    NSTimeInterval _lastEcRecoveryTime;
+    NSUInteger _tickSeq;
+}
 @property (nonatomic) AFClient *client;
 @property (nonatomic) NSTimer *timer;
-@property (nonatomic) NSInteger appliedBoost;
 @property (nonatomic) NSInteger lastPowerRaw;
 @property (nonatomic) NSInteger lastGMode;
 @end
@@ -203,9 +222,14 @@ static NSString * const AFCurveEnabledKey = @"AlienFanCurveEnabled";
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         s = [AFCurveEngine new];
-        s->_interval = 2.0;
-        s->_maxStep = 12;
-        s->_appliedBoost = -1;
+        s->_interval = 3.0;  /* 默认 3.0s 采样：铜管有热容，兼顾响应与极低 EC 负载 */
+        s->_maxStep = 10;
+        for (int i = 0; i < AF_MAX_FANS; i++) {
+            s->_appliedBoostPerFan[i] = -1;
+            s->_lastWriteTempPerFan[i] = -1000.0;
+            s->_lastWriteTimePerFan[i] = 0;
+        }
+        for (int i = 0; i < AF_MAX_SENSORS; i++) { s->_tempSmooth[i] = 0; s->_tempSmoothValid[i] = NO; }
         s->_lastPowerRaw = -999;
         s->_lastGMode = -999;
     });
@@ -324,54 +348,242 @@ static NSString * const AFCurveEnabledKey = @"AlienFanCurveEnabled";
     }
 }
 
+- (void)ensureManualModeIfNeeded
+{
+    if (!_client) return;
+    int cur = [self currentPowerRaw];
+    if (cur != 0x00) {
+        af_set_power_raw(_client, 0x00);
+        _lastPowerRaw = 0x00;
+        usleep(250000); /* Area-51m R2 等 AMW1 机型切换热表需短暂稳定 */
+    }
+}
+
+- (BOOL)hasStuckFanReading
+{
+    if (!_client) return NO;
+    AFFan fans[AF_MAX_FANS] = {0};
+    int nf = af_fans(_client, fans, AF_MAX_FANS);
+    for (int i = 0; i < nf; i++) {
+        if (fans[i].maxRpm > 0 && fans[i].rpm >= (int)(fans[i].maxRpm * 1.45)) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+- (void)resetECFanLatchToMode:(int)targetMode
+{
+    if (!_client) return;
+    /* Area-51m R2 实测：当 GPU 风扇(0x33) EC 锁死在 6000 RPM 时，直接切 0xA0/0x00 无法解除，
+     * 先短暂切入 0xA3(安静) 触发 EC 重载温控表，再切回目标模式即可立刻恢复双风扇正常读数与调速。 */
+    af_set_power_raw(_client, 0xA3);
+    usleep(450000);
+    af_set_power_raw(_client, targetMode);
+    _lastPowerRaw = targetMode;
+    usleep(250000);
+}
+
+- (void)restoreBios
+{
+    [self stop];
+    if (![self connect]) return;
+    if ([self hasStuckFanReading]) {
+        [self resetECFanLatchToMode:0xA0];
+    } else {
+        af_set_power_raw(_client, 0xA0);
+        _lastPowerRaw = 0xA0;
+    }
+    AFInfo inf; af_info(_client, &inf);
+    af_set_all_boost(_client, 0, inf.fans);
+    for (int i = 0; i < AF_MAX_FANS; i++) _appliedBoostPerFan[i] = -1;
+    _stuckFanTicks = 0;
+}
+
+- (void)resetECAndRestoreBios
+{
+    [self stop];
+    if (![self connect]) return;
+    /* 无条件执行 0xA3 → 0xA0 复位 EC 风扇锁存并清零 boost，彻底替代“重启进 Windows 救风扇” */
+    [self resetECFanLatchToMode:0xA0];
+    AFInfo inf; af_info(_client, &inf);
+    af_set_all_boost(_client, 0, inf.fans);
+    for (int i = 0; i < AF_MAX_FANS; i++) _appliedBoostPerFan[i] = -1;
+    _stuckFanTicks = 0;
+    _ecRecoveryStrikes = 0;
+}
+
+- (void)handoffToBiosKeepMemory
+{
+    [_timer invalidate];
+    _timer = nil;
+    _running = NO;
+    if (!_client) return;
+    af_set_power_raw(_client, 0xA0);
+    _lastPowerRaw = 0xA0;
+    AFInfo inf; af_info(_client, &inf);
+    af_set_all_boost(_client, 0, inf.fans);
+    for (int i = 0; i < AF_MAX_FANS; i++) _appliedBoostPerFan[i] = -1;
+}
+
 - (void)tick
 {
     if (!_client || !_activePreset) return;
 
     AFInfo inf;
-    af_info(_client, &inf);
-    if (inf.fans <= 0) return;
+    if (af_info(_client, &inf) != 0 || !inf.ready || inf.fans <= 0) return;
+    _tickSeq++;
 
-    /* 一次模式设置即可，避免每 2 秒重复下发 */
-    if (_activePreset.powerRaw >= 0 && _activePreset.powerRaw != _lastPowerRaw) {
-        af_set_power_raw(_client, (int)_activePreset.powerRaw);
-        _lastPowerRaw = _activePreset.powerRaw;
+    /* 1. 读取各传感器温度并做指数平滑（EMA α=0.45），消除短时温度毛刺造成的风扇拉锯 */
+    int temps[AF_MAX_SENSORS] = {0};
+    int n = af_temps(_client, temps, AF_MAX_SENSORS);
+    if (n <= 0) return;
+
+    double hottest = -1000.0;
+    for (int s = 0; s < n; s++) {
+        if (!_tempSmoothValid[s]) {
+            _tempSmooth[s] = temps[s];
+            _tempSmoothValid[s] = YES;
+        } else {
+            _tempSmooth[s] = _tempSmooth[s] * 0.55 + temps[s] * 0.45;
+        }
+        if (_tempSmooth[s] > hottest) hottest = _tempSmooth[s];
     }
-    if (_activePreset.gmode >= 0 && _activePreset.gmode != _lastGMode) {
+
+    /* 2. 计算各风扇目标 boost（先算出来以便判断 0 RPM 高温卡死） */
+    int fanCount = inf.fans < AF_MAX_FANS ? inf.fans : AF_MAX_FANS;
+    NSInteger targetBoost[AF_MAX_FANS] = {0};
+    double refTemps[AF_MAX_FANS] = {0};
+    for (int f = 0; f < fanCount; f++) {
+        double refTemp = (n >= fanCount) ? _tempSmooth[f] : hottest;
+        refTemps[f] = refTemp;
+        CGFloat target = 0;
+        if (_activePreset.useCurve) {
+            if (refTemp < -500.0) continue;
+            target = [_activePreset boostForTemp:refTemp];
+        } else {
+            target = _activePreset.fixedBoost;
+        }
+        NSInteger t = (NSInteger)lround(target);
+        /* 5% 步进量化：Area-51m R2 转速按 100 RPM 跳变，1% 微调毫无意义却会频繁写 EC 与抖动电机 */
+        t = ((t + 2) / 5) * 5;
+        NSInteger step = MAX(5, ((NSInteger)lround(_maxStep) / 5) * 5);
+        if (_appliedBoostPerFan[f] >= 0 && labs(t - _appliedBoostPerFan[f]) > step) {
+            t = _appliedBoostPerFan[f] + (t > _appliedBoostPerFan[f] ? step : -step);
+        }
+        targetBoost[f] = MAX(0, MIN(100, t));
+    }
+
+    /* 3. EC 异常自愈（每 2 拍检查一次风扇真实 RPM，减轻 EC 负载）：
+     *    同时捕获两种 Area-51m R2 EC 异常：
+     *      a) 锁死超速（如 6000 RPM >= 1.45 * MaxRPM）
+     *      b) 高温停转（rpm == 0 但对应传感器 >= 65°C 且目标 boost >= 15%）
+     *    连续异常 3 次先用 0xA3 复位 EC 锁存；若仍高温停转则自动退回 BIOS 平衡档(0xA0)保底。 */
+    BOOL periodicSync = ((_tickSeq % 20) == 0); /* 约每 60 秒低频校验一次 EC 真实 boost 与模式 */
+    AFFan fans[AF_MAX_FANS] = {0};
+    int nf = 0;
+    if ((_tickSeq % 2) == 0 || _stuckFanTicks > 0 || periodicSync) {
+        nf = af_fans(_client, fans, AF_MAX_FANS);
+        BOOL abnormal = NO;
+        BOOL hotStall = NO;
+        for (int i = 0; i < nf && i < fanCount; i++) {
+            if (fans[i].maxRpm > 0 && fans[i].rpm >= (int)(fans[i].maxRpm * 1.45)) {
+                abnormal = YES;
+            }
+            if (fans[i].rpm == 0 && refTemps[i] >= 65.0 && targetBoost[i] >= 15) {
+                abnormal = YES;
+                hotStall = YES;
+            }
+        }
+        if (abnormal) {
+            _stuckFanTicks++;
+            NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+            if (_stuckFanTicks >= 3 && (now - _lastEcRecoveryTime) >= 45.0) {
+                _lastEcRecoveryTime = now;
+                _stuckFanTicks = 0;
+                _ecRecoveryStrikes++;
+                int desired = (_activePreset.powerRaw >= 0) ? (int)_activePreset.powerRaw : 0x00;
+                if (hotStall && _ecRecoveryStrikes >= 2 && hottest >= 72.0) {
+                    /* 连续复位仍停转且温度高：切回 BIOS 平衡档 0xA0 兜底防过热 */
+                    [self resetECFanLatchToMode:0xA0];
+                    af_set_all_boost(_client, 0, fanCount);
+                    for (int i = 0; i < AF_MAX_FANS; i++) _appliedBoostPerFan[i] = -1;
+                    return;
+                } else {
+                    [self resetECFanLatchToMode:desired];
+                    for (int i = 0; i < AF_MAX_FANS; i++) _appliedBoostPerFan[i] = -1;
+                }
+            }
+        } else {
+            _stuckFanTicks = 0;
+            _ecRecoveryStrikes = 0;
+        }
+    }
+
+    /* 4. 散热模式：仅在首次或周期校验发现偏离时下发，避免每 2 秒反复读/切热表 */
+    NSInteger desiredPower = _activePreset.powerRaw;
+    if (_activePreset.useCurve && desiredPower < 0) {
+        desiredPower = 0x00;
+    }
+    if (desiredPower >= 0 && (_lastPowerRaw != desiredPower || periodicSync)) {
+        int curPower = [self currentPowerRaw];
+        if (curPower != desiredPower) {
+            af_set_power_raw(_client, (int)desiredPower);
+            _lastPowerRaw = desiredPower;
+            usleep(300000);
+            for (int i = 0; i < AF_MAX_FANS; i++) _appliedBoostPerFan[i] = -1;
+        } else {
+            _lastPowerRaw = desiredPower;
+        }
+    }
+    if (inf.hasGmode && _activePreset.gmode >= 0 && _activePreset.gmode != _lastGMode) {
         af_set_gmode(_client, (int)_activePreset.gmode);
         _lastGMode = _activePreset.gmode;
     }
 
-    /* 只下发一次模式后，boost 必须重新下发（切模式会清 boost） */
-    CGFloat target = 0;
-    if (_activePreset.useCurve) {
-        int temps[AF_MAX_SENSORS] = {0};
-        int n = af_temps(_client, temps, AF_MAX_SENSORS);
-        CGFloat hottest = -1000;
-        for (int i = 0; i < n; i++)
-            if (temps[i] > hottest) hottest = temps[i];
-        if (hottest < -500) return;
-        target = [_activePreset boostForTemp:hottest];
-    } else {
-        target = _activePreset.fixedBoost;
+    /* 5. 按需下发 boost（5% 死区 + 3°C 降温迟滞 + 5 秒冷却）：
+     *    - 升温提速（t > prev）且变化 >= 5%：立即响应散热；
+     *    - 降温降速（t < prev）：需同时满足变化 >= 5%、温度比上次写入回落 >= 3°C、且距上次写入 >= 5s；
+     *    - 周期校验（每 ~60s）若发现 EC 实际 boost 偏离 >= 5% 才补发。
+     *    日常办公时几分钟才写 1 次 EC，彻底避免电机反复加减速磨损。 */
+    NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+    BOOL wroteAny = NO;
+    for (int f = 0; f < fanCount; f++) {
+        NSInteger t = targetBoost[f];
+        NSInteger prev = _appliedBoostPerFan[f];
+        BOOL ecDrift = (periodicSync && f < nf && labs(fans[f].boost - (prev >= 0 ? prev : t)) >= 5);
+        BOOL shouldWrite = NO;
+        if (prev < 0 || ecDrift) {
+            shouldWrite = YES;
+        } else if (t > prev && (t - prev) >= 5) {
+            shouldWrite = YES; /* 升温提速：及时响应 */
+        } else if (t < prev && (prev - t) >= 5) {
+            BOOL cooledEnough = (_lastWriteTempPerFan[f] < -500.0) || ((_lastWriteTempPerFan[f] - refTemps[f]) >= 3.0);
+            BOOL coolDownOk   = (now - _lastWriteTimePerFan[f]) >= 5.0;
+            if (cooledEnough && coolDownOk) shouldWrite = YES;
+        }
+        if (shouldWrite) {
+            if (wroteAny) usleep(30000);
+            if (af_set_boost(_client, f, (int)t) == 0) {
+                _appliedBoostPerFan[f] = t;
+                _lastWriteTempPerFan[f] = refTemps[f];
+                _lastWriteTimePerFan[f] = now;
+            }
+            wroteAny = YES;
+        }
     }
-
-    /* 平滑：避免温度抖动导致风扇忽快忽慢 */
-    NSInteger t = (NSInteger)lround(target);
-    if (_appliedBoost >= 0 && labs(t - _appliedBoost) > _maxStep) {
-        t = _appliedBoost + (t > _appliedBoost ? _maxStep : -_maxStep);
-    }
-    t = MAX(0, MIN(100, t));
-
-    af_set_all_boost(_client, (int)t, inf.fans);
-    _appliedBoost = t;
 
     [[NSNotificationCenter defaultCenter] postNotificationName:AFCurveDidTickNotification object:self];
 }
 
 - (void)applyOnce
 {
-    _appliedBoost = -1;
+    for (int i = 0; i < AF_MAX_FANS; i++) {
+        _appliedBoostPerFan[i] = -1;
+        _lastWriteTempPerFan[i] = -1000.0;
+        _lastWriteTimePerFan[i] = 0;
+    }
+    for (int i = 0; i < AF_MAX_SENSORS; i++) _tempSmoothValid[i] = NO;
     _lastPowerRaw = -999;
     _lastGMode = -999;
     [self tick];
@@ -381,7 +593,15 @@ static NSString * const AFCurveEnabledKey = @"AlienFanCurveEnabled";
 {
     if (![self connect]) return NO;
     AFInfo inf; af_info(_client, &inf);
+    if (pct > 0) {
+        [self ensureManualModeIfNeeded];
+    }
     int rc = af_set_all_boost(_client, pct, inf.fans);
+    if (pct == 0 && [self currentPowerRaw] == 0x00) {
+        /* 归零时若处于手动解锁模式，交还 BIOS 默认平衡档（0xA0），防止低载停转 */
+        af_set_power_raw(_client, 0xA0);
+        _lastPowerRaw = 0xA0;
+    }
     self.lastError = rc == 0 ? nil : @"下发 boost 失败";
     return rc == 0;
 }
@@ -389,6 +609,9 @@ static NSString * const AFCurveEnabledKey = @"AlienFanCurveEnabled";
 - (BOOL)setFanBoost:(int)index percent:(int)pct
 {
     if (![self connect]) return NO;
+    if (pct > 0) {
+        [self ensureManualModeIfNeeded];
+    }
     int rc = af_set_boost(_client, index, pct);
     self.lastError = rc == 0 ? nil : @"单风扇下发失败";
     return rc == 0;
@@ -398,6 +621,7 @@ static NSString * const AFCurveEnabledKey = @"AlienFanCurveEnabled";
 {
     if (![self connect]) return NO;
     int rc = af_set_power_raw(_client, raw);
+    if (rc == 0) _lastPowerRaw = raw;
     self.lastError = rc == 0 ? nil : @"设置模式失败（检查原始码是否合法）";
     return rc == 0;
 }
@@ -405,6 +629,10 @@ static NSString * const AFCurveEnabledKey = @"AlienFanCurveEnabled";
 - (BOOL)setGMode:(int)on
 {
     if (![self connect]) return NO;
+    if (!self.info.hasGmode) {
+        self.lastError = @"当前机型不支持 G 模式";
+        return NO;
+    }
     int rc = af_set_gmode(_client, on);
     if (rc != 0) {
         /* 兜底：某些 BIOS 只能靠设 0xAB 进 G 模式 */

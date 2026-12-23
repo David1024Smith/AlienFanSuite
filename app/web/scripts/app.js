@@ -18,7 +18,6 @@
   var lastAttr = Object.create(null); /* SVG 属性脏值表 */
   var lastClass = Object.create(null);/* class 状态脏值表 */
   var pendingCurveDraw = false;      /* drawCurve 的 rAF 合帧标记 */
-  var stageRect = null;              /* 拖动期间缓存绘图区矩形，避免每拍强制布局 */
 
   function setText(el, key, text) {
     if (!el) return;
@@ -47,22 +46,30 @@
   }
 
   var TEMP_MIN = 30, TEMP_MAX = 100;
-  /* 染色阈值：日常轻载不该变色，只有真偏热才用语义色。始终按摄氏度判断 */
-  var TEMP_WARM = 76, TEMP_HOT = 90;
-  /* 温度显示单位：0=摄氏 1=华氏。只影响显示字符串，内部温度值/曲线/阈值全部保持摄氏度 */
-  var tempUnit = 0;
-  function dispTemp(c) {
-    return tempUnit === 1 ? Math.round(c * 9 / 5 + 32) : c;
-  }
-  function tempSuffix() { return tempUnit === 1 ? '°F' : '°C'; }
-  /* 环表弧长：r=52 扫 270° = 52 × 3π/2 ≈ 245.05，必须与 CSS 的 dasharray 一致 */
-  var ARC_LEN = 245.05;
   var curvePoints = [];      /* [{t, b}] 工作副本 */
   var activeName = '';
   var dragging = -1;
   var lastGMode = -1;
   var lastPower = -999;
   var driverStatus = null;
+  var afxDragKbUntil = 0;
+  var afxDragChUntil = 0;
+  var afxDraggingKb = false;
+  var afxDraggingCh = false;
+  var fanFixDragging = [false, false];
+  var fanFixHoldUntil = [0, 0];
+
+  var AFX_PROFILE_ZH = {
+    'Daily': '日常',
+    'Focus': '专注',
+    'Night': '夜间',
+    'Movie': '观影',
+    'Lights Off': '熄灯',
+    'Custom': '自定义'
+  };
+  function afxProfileLabel(id) {
+    return L(AFX_PROFILE_ZH[id] || id || '自定义');
+  }
 
   /* 散热模式原始码 → 中文名（依据 Linux 内核 alienware-wmi 官方文档 + AWCC WMI 枚举）
      USTT = User Selectable Thermal Table（用户可选散热表），m15 R7 使用这一组 */
@@ -92,68 +99,11 @@
       setClass(b, 'tsrc' + b.dataset.source, 'active',
         parseInt(b.dataset.source, 10) === st.menuTempSource);
     });
-    var u = st.tempUnit === 1 ? 1 : 0;
-    if (u !== tempUnit) tempUnit = u;
-    (E.tempUnitBtns || []).forEach(function (b) {
-      setClass(b, 'tunit' + b.dataset.unit, 'active',
-        parseInt(b.dataset.unit, 10) === tempUnit);
-    });
-    renderXAxis();
-  }
-
-  /* 系统监控：CPU / 内存环形表 + 迷你曲线。
-     数据全部来自原生 systemMetrics，只读显示，与风扇控制逻辑完全隔离。 */
-  var SYS_HISTORY = 40;
-  function renderSystemMetrics(m) {
-    if (!m) return;
-    var cpu = m.cpu || {}, mem = m.memory || {};
-
-    function pct(v) { return isFinite(v) ? Math.max(0, Math.min(100, Math.round(v))) : null; }
-
-    // CPU 环表 + 读数
-    var cu = pct(cpu.usage);
-    setText(E.cpuPct, 'cpuPct', cu == null ? '--' : String(cu));
-    /* 弧必须走内联 style：CSS 的 .dial-arc { stroke-dashoffset: 245.05 } 会覆盖
-       presentation attribute，导致弧永远隐藏（风扇弧即因此用 style） */
-    E.cpuArc.style.strokeDashoffset =
-      (245.05 * (1 - (cu == null ? 0 : cu) / 100)).toFixed(2);
-    var ghz = isFinite(cpu.freqGHz) ? cpu.freqGHz.toFixed(2) : '--';
-    setText(E.cpuFreqTag, 'cpuFreqTag', ghz + ' GHz');
-    setText(E.cpuFreqBadge, 'cpuFreqBadge', L(cpu.freqNominal ? '标称' : '实时'));
-    setText(E.cpuUsage, 'cpuUsage', cu == null ? '--%' : cu + '%');
-
-    // 内存环表 + 读数
-    var mu = pct(mem.usage);
-    setText(E.memPct, 'memPct', mu == null ? '--' : String(mu));
-    E.memArc.style.strokeDashoffset =
-      (245.05 * (1 - (mu == null ? 0 : mu) / 100)).toFixed(2);
-    var usedGB = isFinite(mem.usedBytes) ? (mem.usedBytes / 1073741824).toFixed(1) : '--';
-    var totalGB = isFinite(mem.totalBytes) ? (mem.totalBytes / 1073741824).toFixed(1) : '--';
-    setText(E.memUsed, 'memUsed', usedGB + ' GB');
-    setText(E.memGBTag, 'memGBTag', usedGB + ' / ' + totalGB + ' GB');
-
-    drawSpark(E.cpuSparkLine, E.cpuSparkArea, cpu.history, 'cpuSpark');
-    drawSpark(E.memSparkLine, E.memSparkArea, mem.history, 'memSpark');
-  }
-
-  /* 把历史数组画成 viewBox 200×48 的折线 + 填充面积 */
-  function drawSpark(line, area, hist, key) {
-    if (!line || !area || !hist || !hist.length) return;
-    var n = hist.length;
-    var pts = hist.map(function (v, i) {
-      var x = n === 1 ? 0 : i / (n - 1) * 200;
-      var y = 48 - (Math.max(0, Math.min(100, v)) / 100) * 44 - 2;
-      return x.toFixed(1) + ',' + y.toFixed(1);
-    });
-    var d = 'M' + pts.join('L');
-    setAttr(line, key + 'Line', 'd', d);
-    setAttr(area, key + 'Area', 'd', d + 'L200,48L0,48Z');
   }
 
   function renderState(s) {
     if (!s) return;
     renderAppSettings(s.settings);
-    renderSystemMetrics(s.systemMetrics);
 
     // 连接状态
     var connOn = !!s.connected;
@@ -162,8 +112,8 @@
       E.connPill.className = 'conn-pill ' + (connOn ? 'on' : 'off');
     }
     setText(E.connText, 'conn', connOn
-      ? (s.info.fans + ' ' + L('风扇') + ' · ' + L('已连接'))
-      : L('驱动未连接'));
+      ? (s.info.fans + ' FANS · ' + s.info.powers + ' MODES')
+      : '驱动未连接');
 
     // 引擎主控：按钮与状态说明都取自真实运行状态 s.running
     var running = !!s.running;
@@ -175,65 +125,95 @@
       : '未启用 · 风扇按开机 / BIOS 策略运转'));
     setText(E.engineMemText, 'engmem', L('已记住上次选择'));
 
-    // 风扇：环内是「当前转速 / 最大转速」的百分比，右侧是绝对转速
+    // 风扇
     var fans = s.fans || [];
     [0, 1].forEach(function (i) {
       var f = fans[i];
       setText(E['g' + i + 'rpm'], 'g' + i + 'rpm', f ? String(f.rpm) : '----');
       setText(E['g' + i + 'boost'], 'g' + i + 'boost', f ? f.boost + '%' : '--%');
       setText(E['g' + i + 'max'], 'g' + i + 'max', f ? 'MAX ' + f.maxRpm : 'MAX ----');
-      var pct = f && f.maxRpm ? Math.max(0, Math.min(100, f.rpm / f.maxRpm * 100)) : 0;
-      setText(E['g' + i + 'pct'], 'g' + i + 'pct', f ? String(Math.round(pct)) : '--');
-      /* 环进度走 stroke-dashoffset：值越小弧越长，用 CSS transition 平滑 */
-      var off = (ARC_LEN * (1 - pct / 100)).toFixed(2);
-      if (lastAttr['g' + i + 'off'] !== off) {
-        lastAttr['g' + i + 'off'] = off;
-        E['g' + i + 'arc'].style.strokeDashoffset = off;
+      var pct = f && f.maxRpm ? Math.min(100, f.rpm / f.maxRpm * 100) : 0;
+      var w = pct.toFixed(0) + '%';
+      if (lastAttr['g' + i + 'w'] !== w) {
+        lastAttr['g' + i + 'w'] = w;
+        E['g' + i + 'fill'].style.width = w;
+      }
+      if (f && f.maxRpm > 0 && lastAttr['g' + i + 'ticks'] !== f.maxRpm) {
+        lastAttr['g' + i + 'ticks'] = f.maxRpm;
+        var card = E['g' + i + 'fill'] && E['g' + i + 'fill'].closest('.gauge');
+        var ticks = card ? card.querySelectorAll('.gauge-ticks span') : [];
+        for (var k = 0; k < ticks.length; k++) {
+          ticks[k].textContent = String(Math.round(f.maxRpm * k / Math.max(1, ticks.length - 1)));
+        }
       }
     });
 
-    // 温度：数值放在独立 span 里，i18n 重写整棵树后引用依然有效
+    // 温度：只改数值文本节点，不再 innerHTML 重建 <small>°C</small>
     var temps = s.temps || [];
     [0, 1].forEach(function (i) {
       var el = E['temp' + i];
       var v = temps[i];
-      setText(E['t' + i + 'v'], 't' + i + 'v', v == null ? '--' : String(dispTemp(v)));
-      var lvl = v == null ? '' : (v >= TEMP_HOT ? 'hot' : v >= TEMP_WARM ? 'warm' : 'cool');
+      setText(E['tv' + i], 'tv' + i, v == null ? '--' : String(v));
+      var lvl = v == null ? '' : (v >= 75 ? 'hot' : v >= 60 ? 'warm' : 'cool');
       ['cool', 'warm', 'hot'].forEach(function (c) {
         setClass(el, 'temp' + i, c, c === lvl);
       });
     });
     var hottest = temps.length ? Math.max.apply(null, temps) : null;
-    setText(E.topTemp, 'topTemp', (hottest == null ? '--' : dispTemp(hottest)) + tempSuffix());
-    setClass(E.topTemp, 'topTemp', 'warm', hottest != null && hottest >= TEMP_WARM);
-    setClass(E.topTemp, 'topTemp', 'hot', hottest != null && hottest >= TEMP_HOT);
+    setText(E.topTemp, 'topTemp', (hottest == null ? '--' : hottest) + '°C');
 
     // 模式 / 目标：拆成固定文本节点，避免 IH() 触发的全树 i18n apply
     setText(E.tModeName, 'tModeName', powerName(s.currentPower));
     setText(E.tModeHex, 'tModeHex', '0x' +
       (s.currentPower >>> 0).toString(16).toUpperCase().padStart(2, '0'));
-    var target = fans.length && fans[0].boost != null ? Math.round(fans[0].boost / 100 * 4800) : null;
-    setText(E.tTargetVal, 'tTarget', target == null ? '--' : String(target));
+    var maxRpm0 = fans.length && fans[0].maxRpm > 0 ? fans[0].maxRpm : 4800;
+    var target = fans.length && fans[0].boost != null
+      ? (fans[0].boost > 0 ? Math.round(fans[0].boost / 100 * maxRpm0) : fans[0].rpm)
+      : null;
+    setText(E.tTarget, 'tTarget', target == null ? '--' : target + ' RPM');
 
-    // 多级档位高亮（节点已缓存）
+    // 多级档位高亮 + 按本机真实 MaxRPM 动态刷新预计转速
     var boost = fans.length && fans[0].boost != null ? fans[0].boost : -1;
+    var boost1 = fans.length > 1 && fans[1].boost != null ? fans[1].boost : boost;
+    var bothSame = (boost >= 0 && Math.abs(boost - boost1) <= 3);
     (E.steps || []).forEach(function (st) {
-      setClass(st, 'step' + st.dataset.pct, 'active',
-        Math.abs(parseInt(st.dataset.pct, 10) - boost) <= 3);
+      var sp = parseInt(st.dataset.pct, 10);
+      setClass(st, 'step' + sp, 'active', bothSame && Math.abs(sp - boost) <= 3);
+      var rpmEl = st.querySelector('.step-rpm');
+      if (rpmEl) setText(rpmEl, 'stepRpm' + sp, '≈ ' + Math.round(sp / 100 * maxRpm0) + ' RPM');
     });
-    setText(E.levelCurrent, 'level', boost >= 0 ? boost + '%' : '--');
+    setText(E.levelCurrent, 'level', boost >= 0
+      ? (fans.length >= 2 && boost !== boost1 ? ('CPU ' + boost + '% / GPU ' + boost1 + '%') : (boost + '%'))
+      : '--');
+    /* 独立双风扇定速滑块回显（拖动时不覆盖） */
+    var nowMs = Date.now();
+    [0, 1].forEach(function (fi) {
+      var f = fans[fi];
+      var sl = E['fan' + fi + 'FixSlider'];
+      var vl = E['fan' + fi + 'FixVal'];
+      if (sl && f && !fanFixDragging[fi] && nowMs > fanFixHoldUntil[fi]) {
+        var bVal = Math.max(0, Math.min(100, f.boost));
+        var estRpm = f.maxRpm > 0 ? Math.round(bVal / 100 * f.maxRpm) : 0;
+        setSliderVisual(sl, bVal);
+        setText(vl, 'fanFixVal' + fi, bVal + '%' + (estRpm > 0 ? (' · ≈ ' + estRpm + ' RPM') : ''));
+      }
+    });
     /* 曲线接管时给多级调节明确视觉提示 */
     setClass(E.levels, 'levels', 'auto-managed', running);
 
-    // 曲线工作点：脏值检查 + 数值格式化，避免无谓 setAttribute
+    // 曲线工作点：脏值检查 + 数值格式化，并显示双风扇各自 boost
     var cx = tx(hottest == null ? 30 : hottest).toFixed(1);
     var cy = ty(boost).toFixed(1);
     setAttr(E.cursorLine, 'cursorLine', 'x1', cx);
     setAttr(E.cursorLine, 'cursorLine', 'x2', cx);
     setAttr(E.cursorDot, 'cursorDot', 'cx', cx);
     setAttr(E.cursorDot, 'cursorDot', 'cy', cy);
-    setText(E.roTemp, 'roTemp', (hottest == null ? '--' : dispTemp(hottest)) + tempSuffix());
-    setText(E.roBoost, 'roBoost', boost >= 0 ? boost + '%' : '--');
+    setText(E.roTemp, 'roTemp', temps.length >= 2
+      ? ('CPU ' + temps[0] + '°C / GPU ' + temps[1] + '°C')
+      : ((hottest == null ? '--' : hottest) + '°C'));
+    setText(E.roBoost, 'roBoost', fans.length >= 2
+      ? (fans[0].boost + '% / ' + fans[1].boost + '%')
+      : (boost >= 0 ? boost + '%' : '--'));
 
     // 预设列表（仅在名称变化时重建，避免打断交互）
     if (s.activeName !== activeName) {
@@ -248,28 +228,132 @@
       renderModes(s.powers || [], s.currentPower);
     }
 
-    // G 模式开关：G 模式即 USTT 0xAB，两处状态以「读回标志」或「mode=0xAB」为准，
-    // 避免切到 0xAB 后读回延迟导致开关不亮、或切走后仍亮
-    var gOn = !!s.currentGMode || s.currentPower === 0xAB;
-    if (gOn !== lastGMode) {
-      lastGMode = gOn;
-      E.gmodeSwitches.forEach(function (sw) { sw.classList.toggle('on', gOn); });
+    // G 模式开关（仅当 DOM 存在时更新）
+    if (E.swGMode && s.currentGMode !== lastGMode) {
+      lastGMode = s.currentGMode;
+      E.swGMode.classList.toggle('on', !!s.currentGMode);
     }
+
+    // AlienFX 灯光与键盘
+    if (s.alienfx) renderAlienFX(s.alienfx);
   }
 
-  /* 曲线横轴刻度：按显示单位换算标签文字。刻度位置与内部摄氏度映射不变 */
-  function renderXAxis() {
-    (E.xAxisNums || []).forEach(function (el) {
-      var c = parseInt(el.dataset.c, 10);
-      setText(el, 'xaxis' + c, String(dispTemp(c)));
+  function setSliderVisual(el, val) {
+    if (!el) return;
+    var pct = Math.max(0, Math.min(100, Number(val) || 0));
+    el.value = String(pct);
+    el.style.setProperty('--val', pct + '%');
+  }
+
+  function setAfxPill(pillEl, stateEl, key, cls, text) {
+    if (!pillEl) return;
+    if (lastClass[key] !== cls) {
+      lastClass[key] = cls;
+      pillEl.className = 'afx-pill ' + cls;
+    }
+    setText(stateEl, key + '_t', text);
+  }
+
+  function renderAlienFX(afx) {
+    if (!afx || !E.afxKbSlider) return;
+    var now = Date.now();
+
+    // 设备状态条
+    if (afx.keyboardConnected) {
+      setAfxPill(E.afxKbPill, E.afxKbState, 'afxKbPill', 'ok', L('已连接'));
+    } else if (afx.needsInputMonitoring) {
+      setAfxPill(E.afxKbPill, E.afxKbState, 'afxKbPill', 'warn', L('需输入监控权限'));
+    } else {
+      setAfxPill(E.afxKbPill, E.afxKbState, 'afxKbPill', 'off', L('未连接'));
+    }
+
+    setAfxPill(E.afxChPill, E.afxChState, 'afxChPill',
+      afx.chassisConnected ? 'ok' : 'off',
+      L(afx.chassisConnected ? '已连接' : '未连接'));
+
+    setAfxPill(E.afxHkPill, E.afxHkState, 'afxHkPill',
+      afx.hotKeysRegistered ? 'ok' : 'warn',
+      L(afx.hotKeysRegistered ? '已启用' : '未注册'));
+
+    if (E.btnAfxPermInput) {
+      var showPerm = !!afx.needsInputMonitoring;
+      if (lastClass.afxShowPerm !== showPerm) {
+        lastClass.afxShowPerm = showPerm;
+        E.btnAfxPermInput.style.display = showPerm ? '' : 'none';
+      }
+    }
+
+    // 亮度滑块与数字（拖动时不被 1Hz 遥测覆盖）
+    if (!afxDraggingKb && now > afxDragKbUntil) {
+      setText(E.afxKbVal, 'afxKbVal', String(afx.keyboardBrightness));
+      setSliderVisual(E.afxKbSlider, afx.keyboardBrightness);
+    }
+    if (!afxDraggingCh && now > afxDragChUntil) {
+      setText(E.afxChVal, 'afxChVal', String(afx.chassisBrightness));
+      setSliderVisual(E.afxChSlider, afx.chassisBrightness);
+    }
+    setText(E.afxKbEff, 'afxKbEff', L('实际生效 ') + afx.effectiveKeyboard + '%');
+    setText(E.afxChEff, 'afxChEff', L('实际生效 ') + afx.effectiveChassis + '%');
+
+    // 5 组预设卡片
+    setText(E.afxActiveProfile, 'afxActiveProfile', afxProfileLabel(afx.activeProfile));
+    var profMap = {};
+    (afx.profiles || []).forEach(function (p) { profMap[p.id] = p; });
+    (E.afxPresetCards || []).forEach(function (card) {
+      var pid = card.dataset.profile;
+      setClass(card, 'afxPr_' + pid, 'active', afx.activeProfile === pid);
+      var p = profMap[pid];
+      var valEl = card.querySelector('[data-profile-val]');
+      if (p && valEl) {
+        setText(valEl, 'afxPrV_' + pid, L('键 ') + p.keyboard + '% · ' + L('机 ') + p.chassis + '%');
+      }
     });
-    (E.xAxisUnitEls || []).forEach(function (el, idx) {
-      setText(el, 'xaxisUnit' + idx, tempSuffix());
+
+    // 自动化开关
+    setClass(E.swAfxOffDisplay, 'afxOffDisp', 'on', !!afx.offWithDisplay);
+    setClass(E.swAfxOffLocked, 'afxOffLock', 'on', !!afx.offWhileLocked);
+    setClass(E.swAfxBattery, 'afxBatt', 'on', !!afx.batteryProfileEnabled);
+    setText(E.afxBatteryDesc, 'afxBattDesc',
+      L('电池档：键 ') + afx.batteryKeyboard + '% · ' + L('机 ') + afx.batteryChassis + '%');
+    if (E.afxPowerTag) {
+      setClass(E.afxPowerTag, 'afxPowBatt', 'batt', !!afx.onBattery);
+      setText(E.afxPowerTag, 'afxPowTag', L(afx.onBattery ? '电池供电中' : '电源供电'));
+    }
+
+    // TouchGuard
+    setClass(E.swAfxTouchGuard, 'afxTgSw', 'on', !!afx.touchGuardEnabled);
+    var tgStatus = afx.touchGuardStatus || 'off';
+    var tgNeedsPerm = (tgStatus === 'permission' || tgStatus === 'needs_permission');
+    var tgText = tgStatus === 'active' ? L('保护中')
+      : (tgNeedsPerm ? L('缺少权限') : (tgStatus === 'off' ? L('已停用') : L('待恢复')));
+    var tgCls = tgStatus === 'active' ? 'ver-badge ok'
+      : (tgStatus === 'off' ? 'ver-badge checking' : 'ver-badge warn');
+    if (E.afxTgBadge) {
+      if (lastClass.afxTgBadge !== tgCls) {
+        lastClass.afxTgBadge = tgCls;
+        E.afxTgBadge.className = tgCls;
+      }
+      setText(E.afxTgBadge, 'afxTgBadge', tgText);
+    }
+    var curInt = Number(afx.touchGuardInterval || 0.5);
+    (E.afxTgIntervalBtns || []).forEach(function (b) {
+      var v = parseFloat(b.dataset.interval);
+      setClass(b, 'afxTgI_' + b.dataset.interval, 'active', Math.abs(v - curInt) < 0.05);
     });
-    setText(E.curveRange, 'curveRange', dispTemp(TEMP_MIN) + '–' + dispTemp(TEMP_MAX) + tempSuffix());
-    (E.tempUnits || []).forEach(function (el) {
-      setText(el, 'tu' + (el.dataset.slot || ''), tempSuffix());
-    });
+
+    // 权限状态
+    if (E.afxPermInp) {
+      var ig = !!afx.inputMonitoringGranted;
+      setText(E.afxPermInp, 'afxPermInp', L(ig ? '已授权' : '未授权'));
+      setClass(E.afxPermInp, 'afxPermInpOk', 'ok', ig);
+      setClass(E.afxPermInp, 'afxPermInpW', 'warn', !ig);
+    }
+    if (E.afxPermAcc) {
+      var ag = !!afx.accessibilityGranted;
+      setText(E.afxPermAcc, 'afxPermAcc', L(ag ? '已授权' : '未授权'));
+      setClass(E.afxPermAcc, 'afxPermAccOk', 'ok', ag);
+      setClass(E.afxPermAcc, 'afxPermAccW', 'warn', !ag);
+    }
   }
 
   function tx(temp) {
@@ -343,31 +427,29 @@
       name: activeName || '自定义',
       useCurve: true,
       fixedBoost: 0,
-      powerRaw: -1,
+      powerRaw: 0,
       gmode: -1,
-      points: curvePoints.map(function (p) { return [p.t, p.b]; })
+      points: curvePoints.map(function (p) {
+        return [
+          Math.max(TEMP_MIN, Math.min(TEMP_MAX, p.t)),
+          Math.max(0, Math.min(100, p.b))
+        ];
+      })
     };
   }
 
   function initCurveEvents() {
     var stage = $('curveStage');
 
-    /* mousemove 可达 120Hz，每拍读 getBoundingClientRect 会强制同步布局。
-       绘图区在拖动期间位置固定，按下时读一次即可。 */
     function localPoint(e) {
-      var r = stageRect || (stageRect = stage.getBoundingClientRect());
+      var r = stage.getBoundingClientRect();
       return { x: (e.clientX - r.left) / r.width * 1000, y: (e.clientY - r.top) / r.height * 300 };
     }
-    /* 温度按整摄氏度量化时 1°C ≈ 10px，控制点一格一格跳，手感就是"卡"。
-       拖动期间保留 0.1 精度（约 1px），松手后再由引擎按浮点插值。 */
-    function round1(v) { return Math.round(v * 10) / 10; }
 
     stage.addEventListener('mousedown', function (e) {
       var c = e.target.closest ? e.target.closest('.ctrl-point') : null;
       if (!c) return;
       dragging = parseInt(c.dataset.idx, 10);
-      stageRect = stage.getBoundingClientRect();
-      stage.classList.add('dragging');
       drawCurve();
       e.preventDefault();
     });
@@ -375,32 +457,32 @@
     window.addEventListener('mousemove', function (e) {
       if (dragging < 0) return;
       var p = localPoint(e);
-      curvePoints[dragging].t = Math.max(TEMP_MIN, Math.min(TEMP_MAX, round1(invX(p.x))));
-      curvePoints[dragging].b = Math.max(0, Math.min(100, round1(invY(p.y))));
+      curvePoints[dragging].t = Math.max(TEMP_MIN, Math.min(TEMP_MAX, Math.round(invX(p.x))));
+      curvePoints[dragging].b = Math.max(0, Math.min(100, Math.round(invY(p.y))));
       scheduleCurveDraw();
     });
 
     function endDrag() {
       if (dragging < 0) return;
       dragging = -1;
-      stageRect = null;
-      stage.classList.remove('dragging');
       drawCurve();
       persistCurve();
-      toast(L('曲线已更新，点「立即应用」生效'));
+      toast(L('曲线已保存，点「立即应用」生效'));
     }
     window.addEventListener('mouseup', endDrag);
-    /* 鼠标移出窗口再松开时 window 收不到 mouseup，会卡在拖动态 */
     window.addEventListener('blur', endDrag);
 
     stage.addEventListener('dblclick', function (e) {
       var c = e.target.closest ? e.target.closest('.ctrl-point') : null;
       if (c) return;
       var p = localPoint(e);
-      curvePoints.push({ t: Math.round(invX(p.x)), b: Math.round(invY(p.y)) });
+      curvePoints.push({
+        t: Math.max(TEMP_MIN, Math.min(TEMP_MAX, Math.round(invX(p.x)))),
+        b: Math.max(0, Math.min(100, Math.round(invY(p.y))))
+      });
       drawCurve();
       persistCurve();
-      toast(L('曲线已更新，点「立即应用」生效'));
+      toast(L('曲线已保存，点「立即应用」生效'));
     });
 
     stage.addEventListener('contextmenu', function (e) {
@@ -423,21 +505,20 @@
     list.dataset.sig = sig;
 
     list.innerHTML = '';
-    presets.forEach(function (p) {
-      var row = document.createElement('div');
-      row.className = 'row preset-row' + (p.name === active ? ' selected' : '');
+    presets.forEach(function (p, i) {
+      var card = document.createElement('div');
+      card.className = 'preset-card' + (p.name === active ? ' active' : '');
       var mode = p.useCurve ? '温度曲线' : '固定 ' + p.fixedBoost + '%';
-      IH(row,
-        '<div class="row-main"><div class="row-label">' + esc(p.name) + '</div>' +
-        '<div class="row-sub">' + mode + ' · ' + p.points.length + ' 个控制点</div></div>' +
-        '<div class="preset-data"><span>模式 <b>' + (p.powerRaw >= 0 ? '0x' + p.powerRaw.toString(16).toUpperCase() : '保持') +
-        '</b></span><span>G 模式 <b>' + (p.gmode === 1 ? '开' : p.gmode === 0 ? '关' : '保持') + '</b></span></div>' +
-        '<div class="btn-group">' +
-        '<button class="btn" data-act="load" data-name="' + esc(p.name) + '">载入</button>' +
-        '<button class="btn danger" data-act="del" data-name="' + esc(p.name) + '">删除</button>' +
-        '</div>' +
-        '<div class="row-check">✓</div>');
-      list.appendChild(row);
+      IH(card,
+        '<div class="preset-glyph">' + String(i + 1).padStart(2, '0') + '</div>' +
+        '<div class="preset-info"><div class="preset-name">' + esc(p.name) + '</div>' +
+        '<div class="preset-desc">' + mode + ' · ' + p.points.length + ' 个控制点</div></div>' +
+        '<div class="preset-data">散热模式<br><b>' + (p.powerRaw >= 0 ? ('0x' + p.powerRaw.toString(16).toUpperCase().padStart(2, '0') + ' ' + esc(powerName(p.powerRaw))) : '保持') + '</b></div>' +
+        '<div class="preset-btns">' +
+        '<button class="btn-sm" data-act="load" data-name="' + esc(p.name) + '">载入</button>' +
+        '<button class="btn-sm danger" data-act="del" data-name="' + esc(p.name) + '">删除</button>' +
+        '</div>');
+      list.appendChild(card);
     });
   }
 
@@ -445,27 +526,27 @@
     var box = $('modeList');
     box.innerHTML = '';
     powers.forEach(function (raw) {
-      var row = document.createElement('button');
-      row.className = 'row row-btn' + (raw === current ? ' selected' : '');
+      var row = document.createElement('div');
+      row.className = 'mode-row' + (raw === current ? ' active' : '');
       row.dataset.raw = raw;
       var hex = '0x' + raw.toString(16).toUpperCase().padStart(2, '0');
       IH(row, '<span class="mode-hex">' + hex + '</span>' +
-        '<span class="row-main"><span class="row-label">' + esc(powerName(raw)) + '</span></span>' +
-        '<span class="row-check">✓</span>');
+        '<span class="mode-name">' + esc(powerName(raw)) + '</span>' +
+        '<span class="mode-note">' + (raw === current ? L('● 当前') : '') + '</span>');
       row.addEventListener('click', function () {
         AF.call('setPower', { raw: raw })
-          .then(function () {
-            var running = AF.lastState && AF.lastState.running;
-            toast('已切到 ' + hex + (running
-              ? L('，曲线运行中，下一拍补发 boost')
-              : L('，曲线未运行，请到控制台设定档位')));
+          .then(function (r) {
+            if (r && r.data && r.data.curveStopped) {
+              toast('已切到 ' + hex + '（' + powerName(raw) + '），曲线已停用由 BIOS 接管');
+            } else {
+              toast('已切到 ' + hex + '（' + powerName(raw) + '）');
+            }
           })
           .catch(toastErr);
       });
       box.appendChild(row);
     });
-    if (!powers.length) IH(box,
-      '<div class="row"><div class="row-main"><div class="row-sub">读取模式表失败。</div></div></div>');
+    if (!powers.length) IH(box, '<div class="adv-desc">读取模式表失败。</div>');
   }
 
   function esc(s) {
@@ -476,26 +557,15 @@
 
   /* ---------- 导航 ---------- */
   var navBtns = [], viewEls = [];
-  /* 窗口标题由工具栏承载（macOS 的做法），不再在内容区放大字标题 */
-  function setWindowTitle(zh) {
-    var el = $('tbTitle');
-    if (!el || !zh) return;
-    el.textContent = L(zh);
-    var n = el.firstChild;
-    if (n && n.nodeType === 3) n.__afZh = zh;
-  }
   function initNav() {
     navBtns = [].slice.call(document.querySelectorAll('.nav-item'));
     viewEls = [].slice.call(document.querySelectorAll('.view'));
-    var cur = document.querySelector('.nav-item.active');
-    if (cur) setWindowTitle(cur.dataset.title);
     navBtns.forEach(function (btn) {
       btn.addEventListener('click', function () {
         for (var i = 0; i < navBtns.length; i++) navBtns[i].classList.remove('active');
         for (var j = 0; j < viewEls.length; j++) viewEls[j].classList.remove('active');
         btn.classList.add('active');
         $('view-' + btn.dataset.view).classList.add('active');
-        setWindowTitle(btn.dataset.title);
         E.main.scrollTop = 0;
       });
     });
@@ -510,7 +580,7 @@
         .catch(toastErr);
     });
 
-    document.querySelectorAll('.step').forEach(function (st) {
+    document.querySelectorAll('#stepGrid .step').forEach(function (st) {
       st.addEventListener('click', function () {
         var pct = parseInt(st.dataset.pct, 10);
         AF.call('setBoost', { index: -1, pct: pct })
@@ -557,14 +627,14 @@
       }
     });
 
-    E.gmodeSwitches.forEach(function (sw) {
-      sw.addEventListener('click', function () {
-        var on = !sw.classList.contains('on');
+    if ($('swGMode')) {
+      $('swGMode').addEventListener('click', function () {
+        var on = !$('swGMode').classList.contains('on');
         AF.call('setGMode', { on: on ? 1 : 0 })
           .then(function () { toast(L(on ? 'G 模式已开启' : 'G 模式已关闭')); })
           .catch(toastErr);
       });
-    });
+    }
 
     $('btnEngineStop').addEventListener('click', function () {
       AF.call('engine', { op: 'stop' }).then(function () { toast(L('曲线已停用')); }).catch(toastErr);
@@ -575,15 +645,51 @@
       AF.call('restoreBios').then(function () { toast(L('已交还 BIOS 控制')); }).catch(toastErr);
     });
 
+    if ($('btnResetEC')) {
+      $('btnResetEC').addEventListener('click', function () {
+        if (!window.confirm(L('执行 EC 风扇复位（0xA3 → 0xA0）并交还 BIOS 控制？'))) return;
+        AF.call('resetEC')
+          .then(function () { toast(L('EC 风扇锁存已复位，已交还 BIOS 控制')); })
+          .catch(toastErr);
+      });
+    }
+
+    /* 独立双风扇定速滑块：拖动仅预览，松手(change)才写入 1 次 EC */
+    [0, 1].forEach(function (fi) {
+      var sl = E['fan' + fi + 'FixSlider'];
+      var vl = E['fan' + fi + 'FixVal'];
+      if (!sl) return;
+      sl.addEventListener('pointerdown', function () { fanFixDragging[fi] = true; });
+      sl.addEventListener('input', function () {
+        var v = parseInt(this.value, 10);
+        fanFixDragging[fi] = true;
+        fanFixHoldUntil[fi] = Date.now() + 800;
+        this.style.setProperty('--val', v + '%');
+        var fans = (AF.lastState && AF.lastState.fans) || [];
+        var maxR = fans[fi] && fans[fi].maxRpm > 0 ? fans[fi].maxRpm : (fi === 0 ? 3600 : 3400);
+        setText(vl, 'fanFixVal' + fi, v + '% · ≈ ' + Math.round(v / 100 * maxR) + ' RPM');
+      });
+      sl.addEventListener('change', function () {
+        var v = parseInt(this.value, 10);
+        fanFixDragging[fi] = false;
+        fanFixHoldUntil[fi] = Date.now() + 1200;
+        AF.call('setBoost', { index: fi, pct: v })
+          .then(function (r) {
+            var label = fi === 0 ? 'FAN 0 (CPU)' : 'FAN 1 (GPU)';
+            if (r && r.data && r.data.curveStopped) {
+              toast(label + L(' 已定速 ') + v + L('%（曲线已停用，后台 0 写入）'));
+            } else {
+              toast(label + L(' 已定速 ') + v + '%');
+            }
+          }).catch(toastErr);
+      });
+    });
+
     $('rawRun').addEventListener('click', function () {
       var args = {
         com: parseNum($('rawCom').value), sub: parseNum($('rawSub').value),
         a1: parseNum($('rawA1').value), a2: parseNum($('rawA2').value)
       };
-      /* 写命令直接作用 EC：执行前明确告知目标，防止误操作风扇停转 */
-      var isWrite = args.com === 0x15;
-      var warn = (isWrite ? L('这是写入命令，将直接改变硬件状态。确定执行？') : L('确定向 EC 发送此命令？'));
-      if (!window.confirm(warn)) return;
       AF.call('raw', args).then(function (r) {
         $('rawResult').innerHTML = 'WMAX(0x' + args.com.toString(16) + ', 0x' + args.sub.toString(16) +
           ', 0x' + args.a1.toString(16) + ', 0x' + args.a2.toString(16) + ') = <b>' +
@@ -645,21 +751,175 @@
       });
     });
 
-    /* 温度单位切换：只改显示层，内部温度/曲线/阈值保持摄氏度 */
-    (E.tempUnitBtns || []).forEach(function (b) {
-      b.addEventListener('click', function () {
-        var u = parseInt(b.dataset.unit, 10) === 1 ? 1 : 0;
-        AF.call('setTempUnit', { unit: u })
+    document.addEventListener('afstatus', function (e) {
+      setStatus(e.detail.text, e.detail.warn);
+    });
+
+    /* ---------- AlienFX 灯光 / 键盘事件 ---------- */
+    if (E.afxKbSlider) {
+      E.afxKbSlider.addEventListener('pointerdown', function () { afxDraggingKb = true; });
+      E.afxKbSlider.addEventListener('input', function () {
+        var v = parseInt(this.value, 10);
+        afxDraggingKb = true;
+        afxDragKbUntil = Date.now() + 300;
+        setText(E.afxKbVal, 'afxKbVal', String(v));
+        this.style.setProperty('--val', v + '%');
+        AF.call('afxSetKeyboard', { value: v, immediate: false }).catch(function () {});
+      });
+      E.afxKbSlider.addEventListener('change', function () {
+        var v = parseInt(this.value, 10);
+        afxDraggingKb = false;
+        afxDragKbUntil = Date.now() + 250;
+        AF.call('afxSetKeyboard', { value: v, immediate: true })
+          .then(function (r) { if (r && r.data) renderAlienFX(r.data); })
+          .catch(toastErr);
+      });
+    }
+
+    if (E.afxChSlider) {
+      E.afxChSlider.addEventListener('pointerdown', function () { afxDraggingCh = true; });
+      E.afxChSlider.addEventListener('input', function () {
+        var v = parseInt(this.value, 10);
+        afxDraggingCh = true;
+        afxDragChUntil = Date.now() + 300;
+        setText(E.afxChVal, 'afxChVal', String(v));
+        this.style.setProperty('--val', v + '%');
+        AF.call('afxSetChassis', { value: v, immediate: false }).catch(function () {});
+      });
+      E.afxChSlider.addEventListener('change', function () {
+        var v = parseInt(this.value, 10);
+        afxDraggingCh = false;
+        afxDragChUntil = Date.now() + 250;
+        AF.call('afxSetChassis', { value: v, immediate: true })
+          .then(function (r) { if (r && r.data) renderAlienFX(r.data); })
+          .catch(toastErr);
+      });
+    }
+
+    window.addEventListener('pointerup', function () {
+      afxDraggingKb = false;
+      afxDraggingCh = false;
+      fanFixDragging[0] = false;
+      fanFixDragging[1] = false;
+    });
+
+    if ($('afxPresetGrid')) {
+      $('afxPresetGrid').addEventListener('click', function (e) {
+        var saveBtn = e.target.closest('[data-save-profile]');
+        if (saveBtn) {
+          e.stopPropagation();
+          var sp = saveBtn.dataset.saveProfile;
+          AF.call('afxSaveProfile', { profile: sp })
+            .then(function (r) {
+              if (r && r.data) renderAlienFX(r.data);
+              toast(L('已保存当前亮度到「') + afxProfileLabel(sp) + L('」'));
+            }).catch(toastErr);
+          return;
+        }
+        var card = e.target.closest('.afx-preset');
+        if (!card) return;
+        var pid = card.dataset.profile;
+        afxDragKbUntil = 0;
+        afxDragChUntil = 0;
+        AF.call('afxApplyProfile', { profile: pid })
           .then(function (r) {
-            renderAppSettings(r.data);
-            if (AF.lastState) renderState(AF.lastState);
-            toast(L(u === 1 ? '已切换为华氏度' : '已切换为摄氏度'));
+            if (r && r.data) renderAlienFX(r.data);
+            toast(L('灯光场景已切为「') + afxProfileLabel(pid) + L('」'));
+          }).catch(toastErr);
+      });
+    }
+
+    if (E.swAfxOffDisplay) {
+      E.swAfxOffDisplay.addEventListener('click', function () {
+        var on = !E.swAfxOffDisplay.classList.contains('on');
+        AF.call('afxSetOffWithDisplay', { on: on })
+          .then(function (r) {
+            if (r && r.data) renderAlienFX(r.data);
+            toast(L(on ? '已开启息屏自动熄灯' : '已关闭息屏自动熄灯'));
+          }).catch(toastErr);
+      });
+    }
+
+    if (E.swAfxOffLocked) {
+      E.swAfxOffLocked.addEventListener('click', function () {
+        var on = !E.swAfxOffLocked.classList.contains('on');
+        AF.call('afxSetOffWhileLocked', { on: on })
+          .then(function (r) {
+            if (r && r.data) renderAlienFX(r.data);
+            toast(L(on ? '已开启锁屏自动熄灯' : '已关闭锁屏自动熄灯'));
+          }).catch(toastErr);
+      });
+    }
+
+    if (E.swAfxBattery) {
+      E.swAfxBattery.addEventListener('click', function () {
+        var on = !E.swAfxBattery.classList.contains('on');
+        AF.call('afxSetBatteryProfile', { on: on })
+          .then(function (r) {
+            if (r && r.data) renderAlienFX(r.data);
+            toast(L(on ? '已开启电池省电亮度' : '已关闭电池省电亮度'));
+          }).catch(toastErr);
+      });
+    }
+
+    if ($('btnAfxSaveBattery')) {
+      $('btnAfxSaveBattery').addEventListener('click', function () {
+        AF.call('afxSaveBatteryProfile', {})
+          .then(function (r) {
+            if (r && r.data) renderAlienFX(r.data);
+            toast(L('已将当前亮度存为电池省电档'));
+          }).catch(toastErr);
+      });
+    }
+
+    if (E.swAfxTouchGuard) {
+      E.swAfxTouchGuard.addEventListener('click', function () {
+        var on = !E.swAfxTouchGuard.classList.contains('on');
+        AF.call('afxSetTouchGuard', { on: on })
+          .then(function (r) {
+            if (r && r.data) {
+              renderAlienFX(r.data);
+              if (on && (r.data.touchGuardStatus === 'permission' || r.data.touchGuardStatus === 'needs_permission')) {
+                toast(L('请在系统设置中授予辅助功能与输入监控权限'));
+              } else {
+                toast(L(on ? '打字防误触已开启' : '打字防误触已关闭'));
+              }
+            }
+          }).catch(toastErr);
+      });
+    }
+
+    document.querySelectorAll('#afxTgInterval .lang-opt').forEach(function (b) {
+      b.addEventListener('click', function () {
+        var iv = parseFloat(b.dataset.interval);
+        AF.call('afxSetTouchGuardInterval', { interval: iv })
+          .then(function (r) {
+            if (r && r.data) renderAlienFX(r.data);
+            toast(L('防误触延迟已设为 ') + iv.toFixed(1) + 's');
           }).catch(toastErr);
       });
     });
 
-    document.addEventListener('afstatus', function (e) {
-      setStatus(e.detail.text, e.detail.warn);
+    if ($('btnAfxReconnect')) {
+      $('btnAfxReconnect').addEventListener('click', function () {
+        AF.call('afxReconnect', { interactive: true })
+          .then(function (r) {
+            if (r && r.data) renderAlienFX(r.data);
+            toast(L('正在重新连接 AlienFX 灯光控制器…'));
+          }).catch(toastErr);
+      });
+    }
+
+    if (E.btnAfxPermInput) {
+      E.btnAfxPermInput.addEventListener('click', function () {
+        AF.call('afxReconnect', { interactive: true }).catch(toastErr);
+      });
+    }
+
+    document.querySelectorAll('[data-open-privacy]').forEach(function (b) {
+      b.addEventListener('click', function () {
+        AF.call('afxOpenPrivacy', { pane: b.dataset.openPrivacy }).catch(toastErr);
+      });
     });
   }
 
@@ -796,26 +1056,27 @@
       'swLaunch', 'swMinimized', 'connPill', 'connText', 'btnEngine', 'engineCenter',
       'engineStateText', 'engineMemText', 'topTemp', 'tModeName', 'tModeHex', 'tTarget',
       'levelCurrent', 'cursorLine', 'cursorDot', 'roTemp', 'roBoost', 'curvePath',
-      'tTargetVal',
-      'cpuPct', 'cpuArc', 'cpuFreqTag', 'cpuFreqBadge', 'cpuUsage',
-      'memPct', 'memArc', 'memGBTag', 'memUsed',
-      'cpuSpark', 'cpuSparkLine', 'cpuSparkArea', 'memSpark', 'memSparkLine', 'memSparkArea',
-      'curveArea', 'pointGroup', 'modeList', 'main', 'presetList'
+      'curveArea', 'pointGroup', 'modeList', 'swGMode', 'main', 'presetList',
+      'afxKbPill', 'afxKbState', 'afxChPill', 'afxChState', 'afxHkPill', 'afxHkState',
+      'btnAfxPermInput', 'afxKbVal', 'afxKbEff', 'afxKbSlider', 'afxChVal', 'afxChEff',
+      'afxChSlider', 'afxActiveProfile', 'swAfxOffDisplay', 'swAfxOffLocked', 'swAfxBattery',
+      'afxBatteryDesc', 'afxPowerTag', 'swAfxTouchGuard', 'afxTgBadge', 'afxPermInp', 'afxPermAcc',
+      'fan0FixSlider', 'fan0FixVal', 'fan1FixSlider', 'fan1FixVal'
     ];
     [0, 1].forEach(function (i) {
-      ids.push('g' + i + 'rpm', 'g' + i + 'boost', 'g' + i + 'max', 'g' + i + 'arc', 'g' + i + 'pct');
-      ids.push('temp' + i, 't' + i, 't' + i + 'v');
+      ids.push('g' + i + 'rpm', 'g' + i + 'boost', 'g' + i + 'max', 'g' + i + 'fill');
+      ids.push('temp' + i, 't' + i);
     });
     ids.forEach(function (id) { E[id] = $(id); });
-    E.steps = [].slice.call(document.querySelectorAll('.step'));
-    E.gmodeSwitches = [].slice.call(document.querySelectorAll('.gmode-switch'));
-    E.levels = document.querySelector('.levels');
+
+    /* 温度数值节点：t0/t1 的子文本节点（保留 <small>°C</small> 结构） */
+    E.tv0 = E.t0.firstChild;
+    E.tv1 = E.t1.firstChild;
+    E.steps = [].slice.call(document.querySelectorAll('#stepGrid .step'));
+    E.levels = document.querySelector('#view-dashboard .levels');
     E.tempSrcBtns = [].slice.call(document.querySelectorAll('#tempSourceSwitch .lang-opt'));
-    E.tempUnitBtns = [].slice.call(document.querySelectorAll('#tempUnitSwitch .lang-opt'));
-    E.xAxisNums = [].slice.call(document.querySelectorAll('.curve-xaxis .tick-num'));
-    E.xAxisUnitEls = [].slice.call(document.querySelectorAll('.curve-xaxis .tick-unit'));
-    E.tempUnits = [].slice.call(document.querySelectorAll('.stat-value .temp-unit'));
-    E.curveRange = $('curveRange');
+    E.afxPresetCards = [].slice.call(document.querySelectorAll('#afxPresetGrid .afx-preset'));
+    E.afxTgIntervalBtns = [].slice.call(document.querySelectorAll('#afxTgInterval .lang-opt'));
   }
 
   function init() {

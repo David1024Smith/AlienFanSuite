@@ -8,14 +8,14 @@
 #define PPD_W      360.0
 #define PPD_PAD    14.0
 #define PPD_GAP    10.0
-#define PPD_H      448.0
+#define PPD_H      512.0
 
 /* 固定布局（flipped：y 从顶部向下） */
 static NSRect PPDHeaderRect(void)      { return NSMakeRect(PPD_PAD, 8,  PPD_W - 2*PPD_PAD, 20); }
 static NSRect PPDRow1Rect(void)        { return NSMakeRect(PPD_PAD, 34, PPD_W - 2*PPD_PAD, 100); }
 static NSRect PPDRow2Rect(void)        { return NSMakeRect(PPD_PAD, 144,PPD_W - 2*PPD_PAD, 100); }
-static NSRect PPDControlsRect(void)    { return NSMakeRect(PPD_PAD, 254,PPD_W - 2*PPD_PAD, 118); }
-static NSRect PPDActionsRect(void)     { return NSMakeRect(PPD_PAD, 382,PPD_W - 2*PPD_PAD, 54); }
+static NSRect PPDControlsRect(void)    { return NSMakeRect(PPD_PAD, 254,PPD_W - 2*PPD_PAD, 182); }
+static NSRect PPDActionsRect(void)     { return NSMakeRect(PPD_PAD, 446,PPD_W - 2*PPD_PAD, 54); }
 
 @implementation PerfPopoverView {
     /* 指标数据 */
@@ -28,6 +28,10 @@ static NSRect PPDActionsRect(void)     { return NSMakeRect(PPD_PAD, 382,PPD_W - 
     BOOL _running;
     NSString *_modeName;
     NSString *_clockText;
+
+    /* AlienFX 灯光状态 */
+    int _kbBright, _chBright;
+    NSString *_lightProfile;
 
     /* 历史（40 点，view 自维护） */
     NSMutableArray<NSNumber *> *_cpuHist, *_memHist, *_fanHist[2];
@@ -98,6 +102,13 @@ static NSRect PPDActionsRect(void)     { return NSMakeRect(PPD_PAD, 382,PPD_W - 
     _boost    = [fanState[@"boost"] intValue];
     _running  = [fanState[@"running"] boolValue];
     _modeName = fanState[@"modeName"] ?: @"--";
+
+    NSDictionary *afx = fanState[@"alienfx"];
+    if ([afx isKindOfClass:[NSDictionary class]]) {
+        _kbBright = [afx[@"keyboardBrightness"] intValue];
+        _chBright = [afx[@"chassisBrightness"] intValue];
+        _lightProfile = afx[@"activeProfile"] ?: @"Custom";
+    }
 
     NSDateFormatter *fmt = [[NSDateFormatter alloc] init];
     [fmt setDateFormat:@"HH:mm:ss"];
@@ -369,12 +380,13 @@ static void PPDRoundPath(NSBezierPath *path, NSRect r, CGFloat radius)
         hist:_memHist sparkColor:self.memColor
         metaLabel:(self.zh ? @"已用" : @"Used") metaValue:memText hitKey:nil];
 
-    /* ---- 行2：风扇 ---- */
+    /* ---- 行2：风扇（修复宽度未平分导致风扇 2 画出界外的 Bug）---- */
+    NSRect row2 = PPDRow2Rect();
+    CGFloat fanW = (row2.size.width - PPD_GAP) / 2.0;
     for (int i = 0; i < 2; i++) {
-        NSRect card = PPDRow2Rect();
-        card.origin.x += i * (card.size.width + PPD_GAP);
-        NSString *badge = [NSString stringWithFormat:@"%@ · %@",
-                           _running ? (self.zh ? @"曲线" : @"Curve") : (self.zh ? @"固定" : @"Fixed"), _modeName ?: @"--"];
+        NSRect card = NSMakeRect(row2.origin.x + i * (fanW + PPD_GAP), row2.origin.y, fanW, row2.size.height);
+        NSString *badge = [NSString stringWithFormat:@"%@",
+                           i == 0 ? (self.zh ? @"CPU" : @"CPU") : (self.zh ? @"显卡" : @"GPU")];
         [self drawMetricCard:card
             title:[NSString stringWithFormat:self.zh ? @"风扇 %d" : @"Fan %d", i + 1] badge:badge
             pct:_fanRatio[i] ringColor:self.perfColor
@@ -395,11 +407,11 @@ static void PPDRoundPath(NSBezierPath *path, NSRect r, CGFloat radius)
                                                       ctl.origin.y + 9) withAttributes:va];
     }
 
-    NSArray *modeTitles = self.zh ? @[@"平衡", @"冷却", @"安静", @"性能", @"G 模式"]
-                        : @[@"Balanced", @"Cool", @"Quiet", @"Perf", @"G Mode"];
-    NSArray *modeArgs   = @[@0xA0, @0xA2, @0xA3, @0xA4, @0xAB];
+    NSArray *modeTitles = self.zh ? @[@"安静", @"平衡", @"冷却", @"性能", @"手动"]
+                        : @[@"Quiet", @"Balanced", @"Cool", @"Perf", @"Manual"];
+    NSArray *modeArgs   = @[@0xA3, @0xA0, @0xA2, @0xA4, @0x00];
     NSInteger modeSel = -1;
-    NSArray *modeRaws = @[@0xA0, @0xA2, @0xA3, @0xA4, @0xAB];
+    NSArray *modeRaws = @[@0xA3, @0xA0, @0xA2, @0xA4, @0x00];
     for (NSUInteger i = 0; i < modeRaws.count; i++)
         if ([modeRaws[i] intValue] == _powerRaw) modeSel = (NSInteger)i;
     NSColor *modeOnFill = [self.accentColor colorWithAlphaComponent:0.16];
@@ -432,12 +444,46 @@ static void PPDRoundPath(NSBezierPath *path, NSRect r, CGFloat radius)
     NSArray *boostVals = @[@30, @50, @70, @85, @100];
     for (NSUInteger i = 0; i < boostVals.count; i++)
         if ([boostVals[i] intValue] == _boost) boostSel = (NSInteger)i;
-    [self drawChips:boostTitles selected:boostSel
-                 y:sep.origin.y + 26 x:ctl.origin.x + 10
-             width:ctl.size.width - 20
-            colors:@[modeOnFill, modeOnEdge, modeOnText]
+    CGFloat cy2 = [self drawChips:boostTitles selected:boostSel
+                                y:sep.origin.y + 26 x:ctl.origin.x + 10
+                            width:ctl.size.width - 20
+                           colors:@[modeOnFill, modeOnEdge, modeOnText]
+                        textColor:self.secondaryText
+                           hitCmd:@"setBoost" args:boostArgs];
+
+    /* 分隔线 2 + AlienFX 灯光场景快捷排 */
+    NSRect sep2 = NSMakeRect(ctl.origin.x + 10, cy2 + 8, ctl.size.width - 20, 1);
+    [self.trackColor setFill]; NSRectFill(sep2);
+
+    [(self.zh ? @"灯光场景" : @"Lighting") drawAtPoint:NSMakePoint(ctl.origin.x + 10, sep2.origin.y + 8)
+        withAttributes:[self attrs:10.5 weight:NSFontWeightSemibold color:self.secondaryText mono:NO]];
+    {
+        NSString *lv = [NSString stringWithFormat:self.zh ? @"键 %d%% · 机 %d%%" : @"KB %d%% · CH %d%%",
+                        _kbBright, _chBright];
+        NSDictionary *va = [self attrs:9.5 weight:NSFontWeightMedium color:self.tertiaryText mono:YES];
+        NSSize vs = [lv sizeWithAttributes:va];
+        [lv drawAtPoint:NSMakePoint(ctl.origin.x + ctl.size.width - 10 - vs.width,
+                                    sep2.origin.y + 9) withAttributes:va];
+    }
+    NSArray *lightTitles = self.zh ? @[@"日常", @"专注", @"夜间", @"观影", @"熄灯"]
+                                   : @[@"Daily", @"Focus", @"Night", @"Movie", @"Off"];
+    NSArray *lightArgs   = @[@"Daily", @"Focus", @"Night", @"Movie", @"Lights Off"];
+    NSInteger lightSel = -1;
+    for (NSUInteger i = 0; i < lightArgs.count; i++) {
+        if ([lightArgs[i] isEqualToString:_lightProfile]) { lightSel = (NSInteger)i; break; }
+    }
+    NSColor *fxCol = [NSColor colorWithSRGBRed:0.22 green:0.84 blue:0.91 alpha:1.0];
+    NSArray *fxSelColors = @[
+        [fxCol colorWithAlphaComponent:0.16],
+        fxCol,
+        dark ? fxCol : [NSColor colorWithSRGBRed:0.06 green:0.52 blue:0.60 alpha:1.0]
+    ];
+    [self drawChips:lightTitles selected:lightSel
+                  y:sep2.origin.y + 26 x:ctl.origin.x + 10
+              width:ctl.size.width - 20
+             colors:fxSelColors
           textColor:self.secondaryText
-             hitCmd:@"setBoost" args:boostArgs];
+             hitCmd:@"setLightProfile" args:lightArgs];
 
     /* ---- 快捷操作（一行 4 个）---- */
     NSRect act = PPDActionsRect();
@@ -484,6 +530,8 @@ static void PPDRoundPath(NSBezierPath *path, NSRect r, CGFloat radius)
                 if (self.onSetPower) self.onSetPower([arg intValue]);
             } else if ([cmd isEqualToString:@"setBoost"]) {
                 if (self.onSetBoost) self.onSetBoost([arg intValue]);
+            } else if ([cmd isEqualToString:@"setLightProfile"]) {
+                if (self.onSetLightProfile && [arg isKindOfClass:[NSString class]]) self.onSetLightProfile(arg);
             } else if ([cmd isEqualToString:@"action"]) {
                 if (self.onAction) self.onAction(arg);
             }

@@ -19,6 +19,7 @@ NS_ASSUME_NONNULL_BEGIN
 /* 用户操作回调（由 AppDelegate 接到引擎） */
 @property (nonatomic, copy) void (^onSetPower)(int raw);
 @property (nonatomic, copy) void (^onSetBoost)(int pct);
+@property (nonatomic, copy) void (^onSetLightProfile)(NSString *profile);
 @property (nonatomic, copy) void (^onAction)(NSString *act);
 
 /* 界面语言：YES=简体中文（默认），NO=English。设置后需 setNeedsDisplay */

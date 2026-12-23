@@ -65,6 +65,9 @@ extern NSString * const AFCurveDidTickNotification;
 - (BOOL)setFanBoost:(int)index percent:(int)pct;   /* 单风扇调节 */
 - (BOOL)setPowerRaw:(int)raw;
 - (BOOL)setGMode:(int)on;
+- (void)restoreBios;              /* 恢复 BIOS 控制（若 EC 读数异常卡死如 6000 RPM，先经 0xA3 复位） */
+- (void)resetECAndRestoreBios;    /* 强制 0xA3 → 0xA0 复位 EC 风扇锁存并交还 BIOS（无需重启进 Windows） */
+- (void)handoffToBiosKeepMemory;  /* 退出/休眠前安全交还 BIOS 0xA0，但不覆盖用户的开机曲线记忆 */
 
 /* 原始 WMAX（高级面板） */
 - (int)rawCom:(int)com sub:(int)sub a1:(int)a1 a2:(int)a2;

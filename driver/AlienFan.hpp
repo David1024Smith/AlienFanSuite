@@ -19,6 +19,7 @@
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOTimerEventSource.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/acpi/IOACPIPlatformDevice.h>
 
 #define ALIENFAN_MAX_FANS     4
@@ -136,6 +137,7 @@ private:
     IOACPIPlatformDevice *fAcpi;
     IOWorkLoop           *fWorkLoop;
     IOTimerEventSource   *fTimer;
+    IOLock               *fWmaxLock;
 
     UInt8 fDelta;
     int   fDeviceIndex;
@@ -143,6 +145,8 @@ private:
 
     UInt8 fFanIds[ALIENFAN_MAX_FANS];
     int   fFanSensor[ALIENFAN_MAX_FANS];   /* 风扇对应的温度传感器下标，-1 = 无 */
+    int   fMaxRpm[ALIENFAN_MAX_FANS];      /* 探测时缓存的真实最大转速，避免每秒重复 WMAX */
+    bool  fPercentSupported;
     int   fFanCount;
 
     UInt8 fSensorIdx[ALIENFAN_MAX_SENSORS];

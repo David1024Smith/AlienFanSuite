@@ -1,6 +1,7 @@
 #import "AFBridge.h"
 #import "curve.h"
 #import "SysMonitor.h"
+#import "AFXController.h"
 #import <AppKit/AppKit.h>
 
 /* 本版本 App 要求的驱动版本。主版本必须一致，次版本不能低于此值。 */
@@ -13,6 +14,9 @@ static NSString * const AFLaunchAgentLabel = @"com.dongdong.FanControl";
 static NSString * const AFLaunchAgentFile = @"com.dongdong.FanControl.plist";
 
 @implementation AFBridge
+{
+    NSArray<NSNumber *> *_cachedPowers;
+}
 
 + (NSString *)currentLanguage
 {
@@ -240,6 +244,31 @@ static BOOL AFVersionCompatible(NSString *installed, NSString *required)
             [ud setBool:YES forKey:@"AlienFanCurveDenseV2"];
             if (changed) [_engine savePresets:_presets activeName:_activeName];
         }
+
+        /* Area-51m R2 / AMW1 适配迁移（一次性）：
+         * 1) 为旧版 powerRaw=-1 的三套内置预设补齐正确的散热模式（静音→0xA3，均衡/性能→0x00 解锁）；
+         * 2) 修正旧版拖动残留的越界点并落盘。 */
+        if (![ud boolForKey:@"AlienFanAMW1PresetFixV1"]) {
+            NSDictionary *builtins = @{
+                @"静音": [AFPreset defaultQuiet],
+                @"均衡": [AFPreset defaultBalanced],
+                @"性能": [AFPreset defaultPerformance]
+            };
+            BOOL changed = NO;
+            for (NSUInteger i = 0; i < _presets.count; i++) {
+                AFPreset *p = _presets[i];
+                AFPreset *def = builtins[p.name];
+                if (def && p.powerRaw < 0) {
+                    _presets[i] = [def copy];
+                    changed = YES;
+                }
+            }
+            [ud setBool:YES forKey:@"AlienFanAMW1PresetFixV1"];
+            if (changed) {
+                _engine.activePreset = [self presetNamed:_activeName] ?: _presets[0];
+                [_engine savePresets:_presets activeName:_activeName];
+            }
+        }
     }
     return self;
 }
@@ -339,9 +368,21 @@ static BOOL AFVersionCompatible(NSString *installed, NSString *required)
         if (!ok) reply[@"error"] = _engine.lastError ?: @"下发失败";
         data = @{@"curveStopped": @(wasRunning)};
     } else if ([cmd isEqualToString:@"setPower"]) {
-        BOOL ok = [_engine setPowerRaw:[args[@"raw"] intValue]];
+        int raw = [args[@"raw"] intValue];
+        BOOL curveStopped = NO;
+        /* 切换到非手动（非 0x00）的 BIOS 原生模式时自动停用曲线，避免 2 秒后被曲线拉回 0x00 */
+        if (raw != 0x00 && _engine.running) {
+            [_engine stop];
+            curveStopped = YES;
+            if (_onEngineChanged) _onEngineChanged(NO);
+        }
+        BOOL ok = [_engine setPowerRaw:raw];
+        if (ok && raw != 0x00) {
+            [_engine setFixedBoost:0];
+        }
         reply[@"ok"] = @(ok);
         if (!ok) reply[@"error"] = _engine.lastError ?: @"设置模式失败";
+        data = @{@"curveStopped": @(curveStopped)};
     } else if ([cmd isEqualToString:@"setGMode"]) {
         BOOL ok = [_engine setGMode:[args[@"on"] intValue]];
         reply[@"ok"] = @(ok);
@@ -380,6 +421,7 @@ static BOOL AFVersionCompatible(NSString *installed, NSString *required)
                 return [x.name isEqualToString:p.name];
             }];
             if (idx != NSNotFound) self.presets[idx] = p;
+            [self persistPresets];
         }
     } else if ([cmd isEqualToString:@"savePreset"]) {
         AFPreset *p = [AFPreset fromDict:args[@"preset"]];
@@ -424,22 +466,71 @@ static BOOL AFVersionCompatible(NSString *installed, NSString *required)
                     [_engine applyOnce];
                 }
             } else {
-                BOOL ok = [_engine setFixedBoost:p.fixedBoost];
+                if (_engine.running) [_engine stop];
+                BOOL ok = YES;
+                if (p.powerRaw >= 0) {
+                    ok = [_engine setPowerRaw:(int)p.powerRaw];
+                }
+                if (ok && p.fixedBoost > 0) {
+                    ok = [_engine setFixedBoost:(int)p.fixedBoost];
+                } else if (ok && p.fixedBoost == 0) {
+                    [_engine setFixedBoost:0];
+                }
                 reply[@"ok"] = @(ok);
                 if (!ok) reply[@"error"] = _engine.lastError ?: @"下发失败";
-                if (_engine.running) [_engine stop];
             }
             if (_onEngineChanged) _onEngineChanged(_engine.running);
         }
     } else if ([cmd isEqualToString:@"resetPresets"]) {
         [self resetToBuiltins];
     } else if ([cmd isEqualToString:@"restoreBios"]) {
-        [_engine stop];
-        [_engine setFixedBoost:0];
+        [_engine restoreBios];
+        if (_onEngineChanged) _onEngineChanged(NO);
+    } else if ([cmd isEqualToString:@"resetEC"]) {
+        [_engine resetECAndRestoreBios];
         if (_onEngineChanged) _onEngineChanged(NO);
     } else if ([cmd isEqualToString:@"revealConfig"]) {
         NSString *dir = [_engine configDir];
         [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:dir]];
+    } else if ([cmd isEqualToString:@"afxSetKeyboard"]) {
+        [[AFXController shared] setKeyboardBrightness:[args[@"value"] integerValue]
+                                            immediate:[args[@"immediate"] boolValue]];
+        data = [[AFXController shared] snapshot];
+    } else if ([cmd isEqualToString:@"afxSetChassis"]) {
+        [[AFXController shared] setChassisBrightness:[args[@"value"] integerValue]
+                                           immediate:[args[@"immediate"] boolValue]];
+        data = [[AFXController shared] snapshot];
+    } else if ([cmd isEqualToString:@"afxApplyProfile"]) {
+        [[AFXController shared] applyProfile:args[@"profile"] ?: @""];
+        data = [[AFXController shared] snapshot];
+    } else if ([cmd isEqualToString:@"afxSaveProfile"]) {
+        [[AFXController shared] saveCurrentAsProfile:args[@"profile"] ?: @""];
+        data = [[AFXController shared] snapshot];
+    } else if ([cmd isEqualToString:@"afxSetOffWithDisplay"]) {
+        [[AFXController shared] setOffWithDisplay:[args[@"on"] boolValue]];
+        data = [[AFXController shared] snapshot];
+    } else if ([cmd isEqualToString:@"afxSetOffWhileLocked"]) {
+        [[AFXController shared] setOffWhileLocked:[args[@"on"] boolValue]];
+        data = [[AFXController shared] snapshot];
+    } else if ([cmd isEqualToString:@"afxSetBatteryProfile"]) {
+        [[AFXController shared] setBatteryProfileEnabled:[args[@"on"] boolValue]];
+        data = [[AFXController shared] snapshot];
+    } else if ([cmd isEqualToString:@"afxSaveBatteryProfile"]) {
+        [[AFXController shared] saveCurrentAsBatteryProfile];
+        data = [[AFXController shared] snapshot];
+    } else if ([cmd isEqualToString:@"afxSetTouchGuard"]) {
+        [[AFXController shared] setTouchGuardEnabled:[args[@"on"] boolValue] promptPermissions:YES];
+        data = [[AFXController shared] snapshot];
+    } else if ([cmd isEqualToString:@"afxSetTouchGuardInterval"]) {
+        [[AFXController shared] setTouchGuardInterval:[args[@"interval"] doubleValue]];
+        data = [[AFXController shared] snapshot];
+    } else if ([cmd isEqualToString:@"afxReconnect"]) {
+        [[AFXController shared] reconnectInteractive:[args[@"interactive"] boolValue]];
+        data = [[AFXController shared] snapshot];
+    } else if ([cmd isEqualToString:@"afxOpenPrivacy"]) {
+        NSString *pane = args[@"pane"] ?: @"";
+        if ([pane isEqualToString:@"accessibility"]) [[AFXController shared] openAccessibilitySettings];
+        else [[AFXController shared] openInputMonitoringSettings];
     }
 
     if (data) reply[@"data"] = data;
@@ -453,10 +544,8 @@ static BOOL AFVersionCompatible(NSString *installed, NSString *required)
     AFInfo inf = _engine.info;
     AFFan fans[AF_MAX_FANS] = {0};
     int temps[AF_MAX_SENSORS] = {0};
-    int powers[AF_MAX_POWERS] = {0};
     int nf = [_engine readFans:fans max:AF_MAX_FANS];
     int nt = [_engine readTemps:temps max:AF_MAX_SENSORS];
-    int np = [_engine readPowers:powers max:AF_MAX_POWERS];
 
     NSMutableArray *fanArr = [NSMutableArray array];
     for (int i = 0; i < nf; i++)
@@ -467,8 +556,16 @@ static BOOL AFVersionCompatible(NSString *installed, NSString *required)
     NSMutableArray *tempArr = [NSMutableArray array];
     for (int i = 0; i < nt; i++) [tempArr addObject:@(temps[i])];
 
-    NSMutableArray *powerArr = [NSMutableArray array];
-    for (int i = 0; i < np; i++) [powerArr addObject:@(powers[i])];
+    /* 散热模式表在本次启动内恒定不变，首次读到后缓存，避免每次遥测重复触发 6 次 WMAX */
+    NSArray *powerArr = _cachedPowers;
+    if (!powerArr || powerArr.count == 0) {
+        int powers[AF_MAX_POWERS] = {0};
+        int np = [_engine readPowers:powers max:AF_MAX_POWERS];
+        NSMutableArray *pa = [NSMutableArray array];
+        for (int i = 0; i < np; i++) [pa addObject:@(powers[i])];
+        if (pa.count > 0) _cachedPowers = [pa copy];
+        powerArr = pa;
+    }
 
     NSMutableArray *presetArr = [NSMutableArray array];
     for (AFPreset *p in self.presets) [presetArr addObject:[p toDict]];
@@ -498,6 +595,7 @@ static BOOL AFVersionCompatible(NSString *installed, NSString *required)
         @"requiredDriverVersion": AFRequiredDriverVersion,
         @"settings": [AFBridge appSettings],
         @"systemMetrics": systemMetrics,
+        @"alienfx": [[AFXController shared] snapshot],
         @"error": _engine.lastError ?: @""
     };
 }

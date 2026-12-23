@@ -4,6 +4,7 @@
 #import "AFBridge.h"
 #import "SysMonitor.h"
 #import "PerfPopoverView.h"
+#import "AFXController.h"
 #import <objc/runtime.h>
 
 /* ---------- macOS 26 WindowServer 约束刷屏修复（方案 A，治本） ----------
@@ -38,6 +39,22 @@ static void AFCDisableStatusBarTilingConstraintSpam(void)
     if (m1 && m2) method_exchangeImplementations(m1, m2);
 }
 
+/* 顶栏原生拖拽层：覆盖 72px .topbar 区域，解决 FullSizeContentView 下 WKWebView 吃掉鼠标拖拽变成选字的问题 */
+@interface AFTitlebarDragView : NSView
+@end
+
+@implementation AFTitlebarDragView
+- (BOOL)mouseDownCanMoveWindow { return YES; }
+- (void)mouseDown:(NSEvent *)event
+{
+    if (event.clickCount == 2) {
+        [self.window performZoom:nil];
+        return;
+    }
+    [self.window performWindowDragWithEvent:event];
+}
+@end
+
 #define W 1220.0
 #define H 820.0
 
@@ -53,6 +70,9 @@ static NSString *AFLS(NSString *zh, NSString *en)
 @property (nonatomic, strong) AFCurveEngine *engine;
 @property (nonatomic, strong) NSStatusItem *statusItem;
 @property (nonatomic, strong) NSTimer *uiTimer;
+@property (nonatomic, assign) NSUInteger uiTickCount;
+@property (nonatomic, assign) BOOL bootEngineApplied;
+@property (nonatomic, assign) BOOL wasRunningBeforeSleep;
 /* 性能悬浮窗：纯 AppKit 绘制（玻璃由 NSPopover 系统材质承担） */
 @property (nonatomic, strong) NSPopover *perfPopover;
 @property (nonatomic, strong) PerfPopoverView *perfView;
@@ -73,8 +93,16 @@ static NSString *AFLS(NSString *zh, NSString *en)
     _engine = [AFCurveEngine shared];
     [_engine connect];
 
+    /* 启动集成的 AlienFX（键盘/机身灯效 + 快捷键 + TouchGuard + 睡眠自动息灯） */
+    AFXController *afx = [AFXController shared];
+    [afx start];
+
     _bridge = [[AFBridge alloc] initWithEngine:_engine];
     __weak AppDelegate *weakSelf = self;
+    afx.onStateChanged = ^{
+        [weakSelf.bridge pushTelemetry];
+        if (weakSelf.perfPopover.isShown) [weakSelf updatePerfData];
+    };
     _bridge.onEngineChanged = ^(BOOL running) {
         [weakSelf.bridge pushTelemetry];
     };
@@ -93,19 +121,19 @@ static NSString *AFLS(NSString *zh, NSString *en)
     [self buildWindow];
     [self buildStatusBar];
 
-    /* 依据记忆恢复曲线引擎：重启后按钮显示与实际运行严格一致。
-       上次启用→自动 start（按钮显示“停用曲线”）；上次停用→保持 stop，
-       不再出现“按钮写着启用曲线、实际风扇却是曲线在驱动”的状态漂移。 */
-    if (_engine.connected && [AFCurveEngine curveEnabledRemembered]) {
-        [_engine start];
-    } else if (_engine.connected) {
-        /* 开机满转已取消的后备保障：曲线未启用时确保 boost 归零，交还 BIOS 控制。
-           这样即使还装着旧 kext（BootBoost=100），登录后风扇也不会被顶到满转。 */
-        [_engine setFixedBoost:0];
-    }
-
     /* 登录自启带 --background，或用户在设置里开启“启动最小化”时，仅驻留状态栏 */
     BOOL background = [[[NSProcessInfo processInfo] arguments] containsObject:@"--background"];
+
+    /* 开机阶段 kext 可能尚未完成 ACPI 探测，延迟 1.5s 再激活引擎并在未就绪时自动重试（最多 60s） */
+    if (background) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+                           [self tryConnectAndRestoreEngineAttempt:0];
+                       });
+    } else {
+        [self tryConnectAndRestoreEngineAttempt:0];
+    }
+
     if (background || [AFBridge startMinimized]) {
         [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];  /* 隐藏 Dock 图标，纯菜单栏 */
         [_window orderOut:nil];
@@ -123,29 +151,116 @@ static NSString *AFLS(NSString *zh, NSString *en)
                        [self ensurePerfPopover];
                    });
 
+    /* 监听单实例唤醒通知：若后台已运行，用户再次打开 App 时直接唤出主窗口 */
+    [[NSDistributedNotificationCenter defaultCenter]
+        addObserver:self
+           selector:@selector(handleShowWindowNotification:)
+               name:@"com.dongdong.FanControl.ShowWindow"
+             object:nil];
+
+    /* 休眠前安全交还 BIOS（0xA0 + boost 0），唤醒后延迟 3.5 秒按需恢复曲线引擎 */
+    [[[NSWorkspace sharedWorkspace] notificationCenter]
+        addObserver:self
+           selector:@selector(handleSystemWillSleep:)
+               name:NSWorkspaceWillSleepNotification
+             object:nil];
+    [[[NSWorkspace sharedWorkspace] notificationCenter]
+        addObserver:self
+           selector:@selector(handleSystemDidWake:)
+               name:NSWorkspaceDidWakeNotification
+             object:nil];
+
+    _uiTimer = [NSTimer scheduledTimerWithTimeInterval:1.5
+                                                target:self
+                                              selector:@selector(pushTick:)
+                                              userInfo:nil repeats:YES];
+}
+
+- (void)tryConnectAndRestoreEngineAttempt:(NSInteger)attempt
+{
+    if (_bootEngineApplied) return;
     if (!_engine.connected) {
+        [_engine connect];
+    }
+    AFInfo inf = _engine.connected ? _engine.info : (AFInfo){0};
+    if (_engine.connected && inf.ready && inf.fans > 0) {
+        _bootEngineApplied = YES;
+        if ([AFCurveEngine curveEnabledRemembered]) {
+            [_engine start];
+        } else {
+            [_engine setFixedBoost:0];
+        }
+        [self updateStatusBarTitle];
+        if (_window.isVisible) [_bridge pushTelemetry];
+        return;
+    }
+
+    if (attempt < 30) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+                           [self tryConnectAndRestoreEngineAttempt:attempt + 1];
+                       });
+    } else if (!_engine.connected) {
         [_bridge pushStatus:[NSString stringWithFormat:@"%@：%@",
                              AFLS(@"驱动未连接", @"Driver not connected"),
                              _engine.lastError ?: AFLS(@"未知错误", @"Unknown error")] warn:YES];
     }
+}
 
-    _uiTimer = [NSTimer scheduledTimerWithTimeInterval:1.0
-                                                target:self
-                                              selector:@selector(pushTick:)
-                                              userInfo:nil repeats:YES];
+- (void)handleSystemWillSleep:(NSNotification *)note
+{
+    _wasRunningBeforeSleep = _engine.running;
+    if (_engine.connected) {
+        [_engine handoffToBiosKeepMemory];
+    }
+}
+
+- (void)handleSystemDidWake:(NSNotification *)note
+{
+    BOOL shouldResume = _wasRunningBeforeSleep || _engine.running;
+    _wasRunningBeforeSleep = NO;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.5 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+                       if (!self.engine.connected) [self.engine connect];
+                       if (shouldResume && self.engine.connected) {
+                           if (!self.engine.running) [self.engine start];
+                           else [self.engine applyOnce];
+                       }
+                       [self updateStatusBarTitle];
+                       if (self.window.isVisible) [self.bridge pushTelemetry];
+                   });
+}
+
+- (void)handleShowWindowNotification:(NSNotification *)note
+{
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self showWindow:nil];
+    });
+}
+
+- (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)flag
+{
+    if (!flag) [self showWindow:nil];
+    return YES;
 }
 
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)sender { return NO; }
 
 - (BOOL)windowShouldClose:(NSWindow *)window
 {
-    /* 菜单栏常驻工具：关闭按钮视为隐藏，窗口对象保留，避免悬空指针 */
+    /* 菜单栏常驻工具：关闭主窗口后隐藏窗口并切回 Accessory，不残留 Dock 图标 */
     [window orderOut:nil];
+    [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
     return NO;
 }
 
 - (void)applicationWillTerminate:(NSNotification *)notification
 {
+    [[AFXController shared] shutdown];
+    /* 退出软件或系统关机/重启前安全交还 BIOS 平衡档(0xA0)，保留曲线记忆但绝不让 EC 锁在 0x00 */
+    if (_engine.connected) {
+        [_engine handoffToBiosKeepMemory];
+    }
     [_engine savePresets:_bridge.presets activeName:_bridge.activeName];
 }
 
@@ -165,10 +280,10 @@ static NSString *AFLS(NSString *zh, NSString *en)
     _window.delegate = self;
     _window.titlebarAppearsTransparent = YES;
     _window.titleVisibility = NSWindowTitleHidden;
-    /* 跟随系统外观的动态底色：浅色是浅灰、深色是深灰，与 Web 内容背景衔接 */
-    _window.backgroundColor = [NSColor windowBackgroundColor];
-    /* appearance = nil 表示跟随系统，WKWebView 的 prefers-color-scheme 才会正确生效 */
-    _window.appearance = nil;
+    /* 原版暗黑碳黑工业风格（#0b0d10），标题栏保持深色无缝融合 */
+    NSColor *darkBg = [NSColor colorWithSRGBRed:0x0b/255.0 green:0x0d/255.0 blue:0x10/255.0 alpha:1.0];
+    _window.backgroundColor = darkBg;
+    _window.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
     _window.minSize = NSMakeSize(1000, 700);
     /* ARC 下 strong 持有的 NSWindow 必须关掉自动释放：否则点关闭按钮后
        AppKit 会再 release 一次，_window 变野指针，重新显示时必崩 */
@@ -185,12 +300,19 @@ static NSString *AFLS(NSString *zh, NSString *en)
     _webView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     _webView.navigationDelegate = self;
     _webView.allowsMagnification = NO;
-    /* 滚动回弹时露出的底色跟随系统，避免白闪 */
+    /* 滚动回弹时露出的底色与暗黑面板一致，避免白闪 */
     if (@available(macOS 12.0, *)) {
-        _webView.underPageBackgroundColor = [NSColor windowBackgroundColor];
+        _webView.underPageBackgroundColor = darkBg;
     }
     [_window.contentView addSubview:_webView];
     _bridge.webView = _webView;
+
+    /* 顶栏 72px 原生拖拽区（位于 WKWebView 之上，窗口红黄绿按钮之下） */
+    NSRect cb = _window.contentView.bounds;
+    AFTitlebarDragView *dragBar = [[AFTitlebarDragView alloc]
+        initWithFrame:NSMakeRect(0, cb.size.height - 72.0, cb.size.width, 72.0)];
+    dragBar.autoresizingMask = NSViewWidthSizable | NSViewMinYMargin;
+    [_window.contentView addSubview:dragBar positioned:NSWindowAbove relativeTo:_webView];
 
     NSURL *webDir = [[NSBundle mainBundle] URLForResource:@"web" withExtension:nil];
     NSURL *index = [webDir URLByAppendingPathComponent:@"index.html"];
@@ -216,9 +338,21 @@ static NSString *AFLS(NSString *zh, NSString *en)
 
 - (void)pushTick:(NSTimer *)timer
 {
-    [_bridge pushTelemetry];
-    [self updateStatusBarTitle];
-    if (_perfPopover.isShown) [self updatePerfData];
+    _uiTickCount++;
+    BOOL winVisible = (_window && _window.isVisible && !_window.isMiniaturized);
+    BOOL popShown   = (_perfPopover && _perfPopover.isShown);
+
+    /* 仅在主窗口可见时才推送完整 WebView 遥测；后台常驻时每 3 秒仅读 2 个温度刷新状态栏，
+       把后台 WMAX EC 调用量降低 95% 以上，彻底避免高频轮询干扰 EC 调速。 */
+    if (winVisible) {
+        [_bridge pushTelemetry];
+        [self updateStatusBarTitle];
+    } else if (popShown) {
+        [self updatePerfData];
+        [self updateStatusBarTitle];
+    } else if ((_uiTickCount % 2) == 0) {
+        [self updateStatusBarTitle];
+    }
 }
 
 /* 采样系统资源 + 风扇状态，喂给原生悬浮窗视图（与首页共用 SysMonitor 数据源） */
@@ -253,7 +387,8 @@ static NSString *AFLS(NSString *zh, NSString *en)
         @"boost": @(nf > 0 ? fans[0].boost : -1),
         @"running": @(_engine.running),
         @"modeName": [self modeNameForPower:power] ?: @"--",
-        @"fans": [fanArr copy]
+        @"fans": [fanArr copy],
+        @"alienfx": [[AFXController shared] snapshot]
     };
 
     _perfView.zh = [[AFBridge currentLanguage] isEqualToString:@"zh"];
@@ -325,16 +460,30 @@ static NSString *AFLS(NSString *zh, NSString *en)
 {
     if (_perfPopover) return;
 
-    NSRect frame = NSMakeRect(0, 0, 360, 448);
+    NSRect frame = NSMakeRect(0, 0, 360, 512);
     _perfView = [[PerfPopoverView alloc] initWithFrame:frame];
     __weak AppDelegate *weakSelf = self;
     _perfView.onSetPower = ^(int raw) {
+        if (raw != 0x00 && weakSelf.engine.running) {
+            [weakSelf.engine stop];
+        }
         [weakSelf.engine setPowerRaw:raw];
+        if (raw != 0x00) {
+            [weakSelf.engine setFixedBoost:0];
+        }
         [weakSelf.bridge pushTelemetry];
         [weakSelf updatePerfData];
     };
     _perfView.onSetBoost = ^(int pct) {
+        if (weakSelf.engine.running) {
+            [weakSelf.engine stop];
+        }
         [weakSelf.engine setFixedBoost:pct];
+        [weakSelf.bridge pushTelemetry];
+        [weakSelf updatePerfData];
+    };
+    _perfView.onSetLightProfile = ^(NSString *profile) {
+        [[AFXController shared] applyProfile:profile];
         [weakSelf.bridge pushTelemetry];
         [weakSelf updatePerfData];
     };
@@ -421,15 +570,36 @@ static NSString *AFLS(NSString *zh, NSString *en)
     _statusItem.button.title = @"◇°";
     _statusItem.button.toolTip = AFLS(@"单击查看性能",
                                       @"Click for performance popover");
-    /* 关键：不设置 statusItem.menu —— 一旦设置，macOS 左键优先弹菜单、忽略 button action。
-       所有功能已整合进性能悬浮窗，无需菜单。 */
+    /* 左键弹性能悬浮窗，右键弹快捷菜单（无 Dock 图标时方便随时退出/开关） */
     _statusItem.button.target = self;
     _statusItem.button.action = @selector(statusItemClicked:);
+    [_statusItem.button sendActionOn:(NSEventMaskLeftMouseUp | NSEventMaskRightMouseUp)];
 }
 
-/* 状态栏按钮点击：统一弹性能悬浮窗 */
+/* 状态栏按钮点击：左键弹悬浮窗，右键弹快捷菜单 */
 - (void)statusItemClicked:(id)sender
 {
+    NSEvent *ev = [NSApp currentEvent];
+    if (ev && (ev.type == NSEventTypeRightMouseUp || (ev.modifierFlags & NSEventModifierFlagControl))) {
+        if (_perfPopover.isShown) [_perfPopover close];
+        NSMenu *menu = [[NSMenu alloc] init];
+        [menu addItemWithTitle:AFLS(@"打开主窗口", @"Open Main Window")
+                        action:@selector(showWindow:) keyEquivalent:@""];
+        [menu addItemWithTitle:AFLS(_engine.running ? @"停用曲线引擎" : @"启用曲线引擎",
+                                    _engine.running ? @"Stop Curve Engine" : @"Start Curve Engine")
+                        action:_engine.running ? @selector(stopEngine:) : @selector(startEngine:)
+                 keyEquivalent:@""];
+        [menu addItemWithTitle:AFLS(@"恢复 BIOS 控制", @"Restore BIOS Control")
+                        action:@selector(restoreBios:) keyEquivalent:@""];
+        [menu addItem:[NSMenuItem separatorItem]];
+        [menu addItemWithTitle:AFLS(@"退出 FanControl", @"Quit FanControl")
+                        action:@selector(quit:) keyEquivalent:@"q"];
+        for (NSMenuItem *it in menu.itemArray) it.target = self;
+        _statusItem.menu = menu;
+        [_statusItem.button performClick:nil];
+        _statusItem.menu = nil;
+        return;
+    }
     [self togglePerformancePopover:sender];
 }
 
@@ -440,6 +610,7 @@ static NSString *AFLS(NSString *zh, NSString *en)
     if (!_window) [self buildWindow];   /* 兜底：异常路径释放后重建 */
     [_window makeKeyAndOrderFront:nil];
     [NSApp activateIgnoringOtherApps:YES];
+    [_bridge pushTelemetry];
 }
 - (void)showSettings:(id)sender
 {
@@ -461,8 +632,7 @@ static NSString *AFLS(NSString *zh, NSString *en)
 }
 - (void)restoreBios:(id)sender
 {
-    [_engine stop];
-    [_engine setFixedBoost:0];
+    [_engine restoreBios];
     [_bridge pushTelemetry];
 }
 - (void)quit:(id)sender { [NSApp terminate:nil]; }
