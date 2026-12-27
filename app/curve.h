@@ -34,8 +34,9 @@ extern NSString * const AFCurveDidTickNotification;
 @property (nonatomic, readonly) BOOL running;
 @property (nonatomic, readonly) AFInfo info;
 @property (nonatomic, strong)   AFPreset *activePreset;
-@property (nonatomic)           CGFloat maxStep;     /* 每次最多变化多少 %，默认 12 */
-@property (nonatomic)           NSTimeInterval interval; /* 默认 2.0s */
+@property (nonatomic)           CGFloat maxStep;     /* 每次最多变化多少 %，默认 10 */
+@property (nonatomic)           NSTimeInterval interval; /* 默认 3.0s */
+@property (nonatomic)           BOOL syncFans;         /* YES=双扇同步(按最高温，护硬件推荐)，NO=双扇独立 */
 @property (nonatomic, copy)     NSString *lastError;
 
 + (instancetype)shared;

@@ -48,7 +48,7 @@
             <div class="view-kicker">Live Telemetry</div>
             <h1 class="view-title">实时控制台</h1>
           </div>
-          <p class="view-note">读数直接来自 EC 的 WMAX 命令。自动读取本机真实 MaxRPM（Area-51m R2：CPU 3600 / 显卡 3400 RPM），曲线模式下双风扇按各自温度独立控速。</p>
+          <p class="view-note">读数直接来自 EC 的 WMAX 命令。自动读取本机真实 MaxRPM（Area-51m R2：CPU 3600 / 显卡 3400 RPM），曲线默认采用双扇同步护硬件策略。</p>
         </div>
 
         <!-- 曲线引擎主控：从顶栏移入控制台，状态与实际运行严格一致 -->
@@ -188,12 +188,19 @@
           </div>
             <div class="annot">
               <div class="annot-title">曲线引擎 · 护硬件低频写入</div>
-              每 <b id="annotInterval">3.0</b> 秒对 CPU / 显卡传感器做滑动平滑并按各自温度独立计算 boost；输出量化为 <b>5% 步进</b>、单次限幅 <b id="annotStep">10</b>%，升温立即响应、降温需回落 <b>≥ 3°C 且冷却 ≥ 5s</b> 才写入，平时几乎不写 EC。退出或休眠前自动安全交还 BIOS（0xA0）。
+              每 <b id="annotInterval">3.0</b> 秒平滑采样温度，默认按 <b>CPU / 显卡最高温双扇同步</b>（均摊双风扇磨损、吃满双侧鳍片并减少 EC 触发）；输出量化为 <b>5% 步进</b>、单次限幅 <b id="annotStep">10</b>%，升温立即响应、降温需回落 <b>≥ 3°C 且冷却 ≥ 5s</b> 才写入。退出或休眠前自动安全交还 BIOS（0xA0）。
             </div>
         </div>
 
         <div class="panel adv-panel reveal" style="margin-top:18px">
           <div class="adv-title">引擎参数</div>
+          <div class="param-row">
+            <label>控速策略</label>
+            <div class="lang-switch" id="fanSyncSwitch">
+              <button class="lang-opt active" data-sync="1">双扇同步（推荐）</button>
+              <button class="lang-opt" data-sync="0">双扇独立</button>
+            </div>
+          </div>
           <div class="param-row"><label>采样间隔</label><input type="range" id="paramInterval" min="1" max="8" step="0.5" value="3"><output id="outInterval">3.0s</output></div>
           <div class="param-row"><label>单次限幅</label><input type="range" id="paramStep" min="5" max="30" step="5" value="10"><output id="outStep">10%</output></div>
         </div>

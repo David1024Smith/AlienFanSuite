@@ -413,6 +413,8 @@ static BOOL AFVersionCompatible(NSString *installed, NSString *required)
     } else if ([cmd isEqualToString:@"setEngineParams"]) {
         if (args[@"interval"]) _engine.interval = [args[@"interval"] doubleValue];
         if (args[@"maxStep"])  _engine.maxStep  = [args[@"maxStep"] doubleValue];
+        if (args[@"syncFans"] != nil) _engine.syncFans = [args[@"syncFans"] boolValue];
+        data = @{@"interval": @(_engine.interval), @"maxStep": @(_engine.maxStep), @"syncFans": @(_engine.syncFans)};
     } else if ([cmd isEqualToString:@"setActivePreset"]) {
         AFPreset *p = [AFPreset fromDict:args[@"preset"]];
         if (p) {
@@ -590,6 +592,7 @@ static BOOL AFVersionCompatible(NSString *installed, NSString *required)
         @"configDir": [_engine configDir],
         @"interval": @(_engine.interval),
         @"maxStep": @(_engine.maxStep),
+        @"syncFans": @(_engine.syncFans),
         @"language": [AFBridge currentLanguage],
         @"appVersion": [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"?",
         @"requiredDriverVersion": AFRequiredDriverVersion,

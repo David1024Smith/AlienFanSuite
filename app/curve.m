@@ -8,6 +8,7 @@ NSString * const AFCurveDidTickNotification = @"AFCurveDidTick";
 /* 曲线启停状态记忆：写入 NSUserDefaults，重启后据此恢复引擎，避免
    “按钮显示启用曲线，实际风扇却是别的策略在驱动”的状态漂移。 */
 static NSString * const AFCurveEnabledKey = @"AlienFanCurveEnabled";
+static NSString * const AFSyncFansKey     = @"AlienFanSyncFans";
 
 /* ---------------- 曲线点 ---------------- */
 
@@ -224,6 +225,8 @@ static NSString * const AFCurveEnabledKey = @"AlienFanCurveEnabled";
         s = [AFCurveEngine new];
         s->_interval = 3.0;  /* 默认 3.0s 采样：铜管有热容，兼顾响应与极低 EC 负载 */
         s->_maxStep = 10;
+        NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+        s->_syncFans = ([ud objectForKey:AFSyncFansKey] == nil) ? YES : [ud boolForKey:AFSyncFansKey];
         for (int i = 0; i < AF_MAX_FANS; i++) {
             s->_appliedBoostPerFan[i] = -1;
             s->_lastWriteTempPerFan[i] = -1000.0;
@@ -348,6 +351,16 @@ static NSString * const AFCurveEnabledKey = @"AlienFanCurveEnabled";
     }
 }
 
+- (void)setSyncFans:(BOOL)syncFans
+{
+    if (_syncFans == syncFans) return;
+    _syncFans = syncFans;
+    [[NSUserDefaults standardUserDefaults] setBool:syncFans forKey:AFSyncFansKey];
+    if (_running) {
+        [self applyOnce];
+    }
+}
+
 - (void)ensureManualModeIfNeeded
 {
     if (!_client) return;
@@ -450,12 +463,15 @@ static NSString * const AFCurveEnabledKey = @"AlienFanCurveEnabled";
         if (_tempSmooth[s] > hottest) hottest = _tempSmooth[s];
     }
 
-    /* 2. 计算各风扇目标 boost（先算出来以便判断 0 RPM 高温卡死） */
+    /* 2. 计算各风扇目标 boost：
+     *    - 双扇同步模式（默认，护硬件）：统一按 max(CPU, GPU) 最高平滑温度算同一档 boost，
+     *      吃满双侧鳍片+桥接热管、压低峰值转速、均衡左右轴承寿命并大幅减少 EC 写入触发次数；
+     *    - 双扇独立模式：Fan0 按 CPU、Fan1 按 GPU 各自独立计算。 */
     int fanCount = inf.fans < AF_MAX_FANS ? inf.fans : AF_MAX_FANS;
     NSInteger targetBoost[AF_MAX_FANS] = {0};
     double refTemps[AF_MAX_FANS] = {0};
     for (int f = 0; f < fanCount; f++) {
-        double refTemp = (n >= fanCount) ? _tempSmooth[f] : hottest;
+        double refTemp = (_syncFans || n < fanCount) ? hottest : _tempSmooth[f];
         refTemps[f] = refTemp;
         CGFloat target = 0;
         if (_activePreset.useCurve) {

@@ -103,6 +103,11 @@
     '%，避免风扇忽快忽慢。切散热模式会清空 boost，曲线运行时下一拍自动补发。':
       '%, avoiding abrupt fan speed changes. Switching thermal mode clears boost; a running curve re-sends it on the next tick.',
     '引擎参数': 'Engine Parameters',
+    '控速策略': 'Sync Strategy',
+    '双扇同步（推荐）': 'Synced (Recommended)',
+    '双扇独立': 'Independent',
+    '已切为双扇同步（按最高温，护硬件推荐）': 'Switched to synced dual-fan mode',
+    '已切为双扇独立控速': 'Switched to independent dual-fan mode',
     '采样间隔': 'Sample Interval',
     '单次限幅': 'Max Step',
 

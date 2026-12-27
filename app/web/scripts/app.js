@@ -234,6 +234,14 @@
       E.swGMode.classList.toggle('on', !!s.currentGMode);
     }
 
+    // 同步/独立模式按钮回显
+    if (s.syncFans !== undefined) {
+      var syncOn = !!s.syncFans;
+      (E.fanSyncBtns || []).forEach(function (b) {
+        setClass(b, 'fsync' + b.dataset.sync, 'active', (b.dataset.sync === '1') === syncOn);
+      });
+    }
+
     // AlienFX 灯光与键盘
     if (s.alienfx) renderAlienFX(s.alienfx);
   }
@@ -710,6 +718,19 @@
       AF.call('setEngineParams', { maxStep: v }).catch(function () {});
     });
 
+    document.querySelectorAll('#fanSyncSwitch .lang-opt').forEach(function (b) {
+      b.addEventListener('click', function () {
+        var on = b.dataset.sync === '1';
+        AF.call('setEngineParams', { syncFans: on })
+          .then(function () {
+            (E.fanSyncBtns || []).forEach(function (x) {
+              setClass(x, 'fsync' + x.dataset.sync, 'active', (x.dataset.sync === '1') === on);
+            });
+            toast(L(on ? '已切为双扇同步（按最高温，护硬件推荐）' : '已切为双扇独立控速'));
+          }).catch(toastErr);
+      });
+    });
+
     $('btnRecheck').addEventListener('click', function () { loadDriverStatus(true); });
 
     /* 必须限定 #langSwitch：温度来源按钮也用 .lang-opt，误绑会在切换温度来源时把语言强切回中文 */
@@ -1075,6 +1096,7 @@
     E.steps = [].slice.call(document.querySelectorAll('#stepGrid .step'));
     E.levels = document.querySelector('#view-dashboard .levels');
     E.tempSrcBtns = [].slice.call(document.querySelectorAll('#tempSourceSwitch .lang-opt'));
+    E.fanSyncBtns = [].slice.call(document.querySelectorAll('#fanSyncSwitch .lang-opt'));
     E.afxPresetCards = [].slice.call(document.querySelectorAll('#afxPresetGrid .afx-preset'));
     E.afxTgIntervalBtns = [].slice.call(document.querySelectorAll('#afxTgInterval .lang-opt'));
   }
