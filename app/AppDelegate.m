@@ -244,6 +244,15 @@ static NSString *AFLS(NSString *zh, NSString *en)
     return YES;
 }
 
+- (void)applicationDidBecomeActive:(NSNotification *)notification
+{
+    /* 用户从“系统设置 → 隐私与安全性”授权切回窗口时，若灯光设备未就绪则自动检查重连 */
+    NSDictionary *snap = [[AFXController shared] snapshot];
+    if (![snap[@"keyboardConnected"] boolValue] && [snap[@"inputMonitoringGranted"] boolValue]) {
+        [[AFXController shared] reconnectInteractive:NO];
+    }
+}
+
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)sender { return NO; }
 
 - (BOOL)windowShouldClose:(NSWindow *)window

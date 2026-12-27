@@ -97,22 +97,28 @@ static NSString * const AFLaunchAgentFile = @"com.dongdong.FanControl.plist";
         return YES;
     }
 
-    NSString *exe = [[NSBundle mainBundle] executablePath] ?: @"";
-    if (!exe.length) return NO;
-    /* --background 让登录启动时不弹主窗口，仅驻留状态栏 */
+    NSString *bundlePath = [[NSBundle mainBundle] bundlePath] ?: @"";
+    if (!bundlePath.length) return NO;
+    /* 通过 LaunchServices (open -a) 在 Aqua 图形会话中启动 .app：
+       直接由 launchd 拉起裸 Mach-O + ProcessType=Background 会导致 macOS TCC
+       在重启后丢掉 .app 包归属，从而触发“明明给了输入监控权限却仍报无权限”。 */
     NSString *xml = [NSString stringWithFormat:
         @"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
         @"<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
         @"<plist version=\"1.0\"><dict>\n"
         @"  <key>Label</key><string>%@</string>\n"
+        @"  <key>AssociatedBundleIdentifiers</key><string>com.dongdong.FanControl</string>\n"
+        @"  <key>LimitLoadToSessionType</key><string>Aqua</string>\n"
         @"  <key>ProgramArguments</key><array>\n"
+        @"    <string>/usr/bin/open</string>\n"
+        @"    <string>-a</string>\n"
         @"    <string>%@</string>\n"
+        @"    <string>--args</string>\n"
         @"    <string>--background</string>\n"
         @"  </array>\n"
         @"  <key>RunAtLoad</key><true/>\n"
         @"  <key>KeepAlive</key><false/>\n"
-        @"  <key>ProcessType</key><string>Background</string>\n"
-        @"</dict></plist>\n", AFLaunchAgentLabel, exe];
+        @"</dict></plist>\n", AFLaunchAgentLabel, bundlePath];
 
     NSString *dir = [path stringByDeletingLastPathComponent];
     [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:NULL];

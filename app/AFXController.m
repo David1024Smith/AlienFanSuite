@@ -710,6 +710,15 @@ static CGEventRef AFXTouchGuardCallback(CGEventTapProxy proxy, CGEventType type,
 {
     [self startTouchGuardIfPossible];
     AlienFX_Bridge *bridge = AlienFX_Bridge.sharedManager;
+    /* 若权限刚刚被系统批准但键盘尚未连接，自动静默触发重连（带 5s 冷却） */
+    if (!self.computerSleeping && ![bridge keyboardConnected] && CGPreflightListenEventAccess()) {
+        static NSTimeInterval sLastAutoReconnect = 0;
+        NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+        if (now - sLastAutoReconnect >= 5.0) {
+            sLastAutoReconnect = now;
+            [self scheduleReconnectStartingAtAttempt:0 delay:0.2];
+        }
+    }
     NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
 
     NSMutableArray *profiles = [NSMutableArray array];
